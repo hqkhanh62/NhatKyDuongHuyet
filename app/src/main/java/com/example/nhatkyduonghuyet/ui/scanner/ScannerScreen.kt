@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -142,6 +143,7 @@ fun ScannerScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .navigationBarsPadding()
             ) {
                 cameraError?.let {
                     Text(
@@ -222,12 +224,16 @@ private fun ScannerTopBar(
                     "Quét máy đo - AI OCR",
                     color = Color.White,
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                 )
                 Text(
-                    "ML Kit • nhận diện số, giờ và ngày trên màn hình",
+                    "ML Kit • nhận diện số, giờ và ngày",
                     color = Color.White.copy(alpha = 0.7f),
-                    fontSize = 11.sp
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                 )
             }
             IconButton(onClick = onToggleTorch) {
@@ -256,22 +262,28 @@ private fun ScanningHint(statusMessage: String?, modifier: Modifier = Modifier) 
             "Đưa màn hình máy đo lấp đầy khung và giữ yên",
             color = Color.White,
             fontWeight = FontWeight.Bold,
-            fontSize = 14.sp
+            fontSize = 14.sp,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center
         )
         Text(
             "Cách 15-20cm, tránh bóng loá trên mặt kính • chạm vào màn hình để lấy nét",
             color = Color.White.copy(alpha = 0.75f),
-            fontSize = 12.sp
+            fontSize = 12.sp,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center
         )
         statusMessage?.let {
             Surface(
                 color = Color.White.copy(alpha = 0.12f),
-                shape = RoundedCornerShape(50)
+                shape = RoundedCornerShape(16.dp)
             ) {
                 Text(
                     text = it,
                     color = Color.White,
                     fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    maxLines = 5,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             }

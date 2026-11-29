@@ -275,6 +275,15 @@ class SevenSegmentDecoderTest {
     }
 
     @Test
+    fun `reads a light LCD photographed in dim light with grainy glass`() {
+        // Regression (On Call Plus): the grey LCD background averages ~100-130 in a
+        // dim photo. The old "mean < 110 means backlit" rule inverted the polarity
+        // and grain below the Otsu threshold fused into one giant blob.
+        assertReads(5.7f, "5.7", background = 125, foreground = 15, noise = 30, label = true)
+        assertReads(5.7f, "5.7", background = 105, foreground = 10, noise = 25, label = false)
+    }
+
+    @Test
     fun `tolerates sensor noise`() {
         assertReads(6.9f, "6.9", noise = 18)
     }

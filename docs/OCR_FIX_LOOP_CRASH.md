@@ -1,0 +1,85 @@
+# Sửa lỗi: AI OCR chỉ quét một lượt rồi thoát / không nhận dạng được màn hình máy đo
+
+## Triệu chứng
+Thanh quét chạy hết ROI đúng một vòng (~1,6 s) rồi màn hình "Quét máy đo - AI OCR" đóng
+(app sập/treo), chỉ số không được nhận dạng.
+
+## Nguyên nhân (đọc từ mã nguồn)
+1. `GlucoseScanner.processHybrid` là chuỗi callback ML Kit lồng 4-5 tầng; bitmap bị recycle ở
+   **ba nơi** (preview, watchdog 5 s, scanner) -> dùng lại bitmap đã recycle / recycle hai lần.
+2. Bitmap quét chữ nhỏ có thể phình tới ~16 MB/frame (4 fps) -> `OutOfMemoryError`. Đây là
+   `Error`, không bị `catch (e: Exception)` bắt -> sập app ngay sau lượt đầu tiên.
+3. Analyzer chụp lambda `onResult/onOcrFields`, kích thước view/khung ở lần dựng đầu tiên
+   (stale), nên ROI và `liveFields` có thể lệch khi bố cục đổi.
+4. Nếu composable rời màn hình trước khi `ProcessCameraProvider` sẵn sàng, camera vẫn bị bind
+   vào lifecycle (rò camera) và `shutdownNow()` khiến CameraX đẩy frame vào executor đã đóng.
+5. `ScanViewModel.confirm/undo/refreshInsight` chạy `viewModelScope.launch` không có try/catch.
+
+## Thay đổi
+- `ml/GlucoseScanner.kt`: `processHybrid` viết lại thành pipeline **tuần tự một luồng**
+  (`Tasks.await` có hạn chót 3 s mỗi lượt ML Kit), bitmap giải phóng trong `finally`, bắt cả
+  `Throwable` (OOM). Giữ nguyên `combineHybrid`, parser, sweep và các test hook.
+- `ui/scanner/GlucoseCameraPreview.kt`: analyzer tách ra `analyzeFrame`, trả `ImageProxy` ngay
+  sau khi sao chép bitmap, bỏ cổng `isProcessing` + watchdog, đẩy kết quả về main theo thứ tự,
+  dùng `rememberUpdatedState` + `geometryRef` (hết lambda/kích thước cũ), `clearAnalyzer()`
+  trước khi `shutdownNow()`, không bind camera nếu đã dispose, bật đèn flash sau khi camera sẵn sàng.
+- `ml/ImageUtils.kt`: giới hạn 3 MP cho mọi bitmap OCR phóng to.
+- `ui/scanner/ScanViewModel.kt`: bọc `confirm`, `undo`, `refreshInsight` bằng try/catch.
+- `app/build.gradle`: bỏ khai báo trùng (CameraX, ML Kit, lifecycle, kapt, buildFeatures) và
+  thư viện không dùng (`mlkit:translate`, `tensorflow-lite-support`, viewBinding) -> APK nhẹ hơn.
+- Dọn `hs_err_pid*.log`, `replay_pid*.log`, `.kotlin/`; thêm `replay_pid*.log` vào `.gitignore`.
+
+## Cần kiểm tra trên máy thật
+Chưa chạy được Gradle/Android SDK trong môi trường này, nên thay đổi chưa được biên dịch.
+Chạy `./gradlew testDebugUnitTest assembleDebug`, rồi quét máy đo ≥ 3 lần liên tiếp
+(cả từ Dashboard và từ chi tiết ngày) để xác nhận vòng quét không dừng sau lượt đầu.
+
+## Bản vá 2: không nhận dạng được chỉ số
+- `combineHybrid`: pixel reader (đã lọc ≥ 0.78) được nhận khi ML Kit không đọc ra gì; trước đây
+  ngưỡng 0.85 làm mất các lần đọc đúng.
+- `processHybrid`: áp dụng `OCR_ROI_PADDING_X/Y` (đã khai báo nhưng chưa từng dùng) cho vùng crop chính.
+- Khi chưa thấy chỉ số, màn hình hiện dòng chẩn đoán `[px=<raw>@<độ tin cậy> ocr='<văn bản>']`.
+
+## Bản vá 3: bộ đọc seven-segment không đọc được On Call Plus (nguyên nhân thật)
+Chạy `SevenSegmentDecoder` trực tiếp trên ảnh máy On Call Plus (trình biên dịch Kotlin có sẵn
+trong Gradle) cho thấy nó trả `null` ở mọi kiểu crop. Ba lỗi:
+1. **Đoán cực sai.** Quy tắc "độ sáng trung bình < 110 => màn hình nền tối" coi nền xám của LCD
+   sáng chụp trong phòng tối (trung bình ~100-130) là màn hình backlit -> cả nền thành một
+   "chữ số" khổng lồ. Nay thử cả hai cực (LCD sáng trước, backlit sau); cực sai chỉ cho ra
+   `null`, không cho ra số sai.
+2. **Hạt nhiễu của kính LCD.** Các hạt dưới ngưỡng Otsu bị phép closing dính thành một khối nuốt
+   mất chữ số. Nay: làm mờ hộp nhẹ -> ngưỡng cục bộ (0.80 x độ sáng nền cục bộ) -> opening.
+3. **Viền máy/khung LCD trong crop rộng** thành khối lớn làm "chiều cao chữ số" tham chiếu bị sai.
+   Nay loại các khối chạm mép crop quá lớn hoặc quá dẹt.
+
+Kết quả trên ảnh thật (chưa tăng tương phản và có tăng tương phản 1.6x như app): đọc đúng
+`5.7`, độ tin cậy 1.0, ở 17/18 kiểu crop từ sát chữ số tới cả khung ảnh. 21/21 unit test của
+decoder đạt (có thêm test hồi quy `reads a light LCD photographed in dim light with grainy glass`,
+test này **fail** trên decoder cũ).
+
+## Bản vá 4: không frame nào được phân tích (lỗi do bản vá 1)
+`analyzeFrame` đặt lại `lastFrameDoneAt` trong `finally` kể cả với frame bị bỏ qua do throttle 250 ms.
+Camera giao ~30 frame/s nên khoảng nghỉ không bao giờ đủ -> **không frame nào được phân tích**
+(app hết thoát vì chẳng còn gì chạy, nhưng cũng không bao giờ có dòng chẩn đoán hay chỉ số).
+Nay chỉ cập nhật mốc khi frame thực sự được phân tích; lỗi trong analyzer cũng hiện lên màn hình
+dưới dạng `[lỗi: ...]`. Decoder: bỏ qua mảnh viền chạm mép crop (trước đây có thể đọc `5.7` thành `15.7`
+ở crop rất rộng). Đã kiểm tra trên ảnh chụp màn hình app: khung xanh, khung có đệm và crop rộng đều đọc `5.7`.
+
+## Bản vá 5: nguyên nhân gốc của lỗi "quét một vòng rồi thoát" - regex không tương thích Android
+Màn hình hiện `NoClassDefFoundError: ...ml.MeterTextParser`. Khởi tạo tĩnh của `object MeterTextParser`
+ném lỗi trên Android vì engine regex của Android là **ICU**, không phải `java.util.regex` như JVM
+unit test: ICU hiểu `[:` là cú pháp lớp POSIX (`[:alpha:]`). Hai regex `LOOSE_TIME_STRIP` và
+`LOOSE_TIME` có `[:;]` rồi `(?![\d:])` ở cuối nên ICU ghép thành một "lớp POSIX" sai -> lỗi cú pháp
+-> `ExceptionInInitializerError` ở lần dùng đầu tiên (sập app ở bản gốc), các lần sau là
+`NoClassDefFoundError`. Giả thuyết OOM ở bản vá 1 là sai: đó chỉ là biện pháp phòng thủ thêm.
+
+Sửa: mọi `[:` trong regex đổi thành `[\\:` (9 chỗ). Kiểm tra bằng ICU4C thật
+(`libicui18n`, qua ctypes) cho **mọi** `Regex(...)` trong `src/main`: 0 lỗi (trước đó 2 lỗi).
+34/34 test `MeterTextParserTest` vẫn đạt.
+Quy tắc cho code sau này: không bao giờ viết `[:` trong regex; test chỉ trên JVM là chưa đủ.
+
+## Patch 6 – Đồng bộ AI OCR DayDetail ↔ Dashboard, tối ưu layout Samsung A16
+- `domain/scanner/ScanMessages.kt` (mới): lời nhắc/gợi ý + `rejectionMessage` dùng chung; `ScanViewModel` và `CameraScannerDialog` cùng gọi.
+- `CameraScannerDialog`: bỏ `StableReadingTracker` riêng, dùng `FrameAccumulator`/`FrameOutcome` như Dashboard (frame bị loại xoá phiếu cũ; mã lỗi máy đo đọc qua ref mới nhất, không còn closure cũ); hiện chỉ số live + dòng chẩn đoán.
+- Layout cho ~411dp: tiêu đề/nút `maxLines=1` + ellipsis, banner xác nhận mỗi thông tin một dòng, 2 nút chia đều `weight(1f)`, khung trạng thái cuộn được (tối đa 96dp), `navigationBarsPadding()` ở dialog và Dashboard, overlay hint căn giữa tối đa 4 dòng, chip `maxLines=1`.
+- Test mới: `ScanMessagesTest`.

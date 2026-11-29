@@ -13,7 +13,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.FlashOn
@@ -42,12 +47,14 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.example.nhatkyduonghuyet.domain.scanner.AutoImportPipeline
+import com.example.nhatkyduonghuyet.domain.scanner.FrameAccumulator
+import com.example.nhatkyduonghuyet.domain.scanner.FrameOutcome
+import com.example.nhatkyduonghuyet.domain.scanner.ScanMessages
 import com.example.nhatkyduonghuyet.domain.scanner.FieldSource
 import com.example.nhatkyduonghuyet.domain.scanner.GlucoseSession
 import com.example.nhatkyduonghuyet.ml.GlucoseScanner
 import com.example.nhatkyduonghuyet.ml.MeterDisplayFields
 import com.example.nhatkyduonghuyet.ml.ScannedGlucoseResult
-import com.example.nhatkyduonghuyet.ml.StableReadingTracker
 import com.example.nhatkyduonghuyet.ui.scanner.GlucoseCameraPreview
 import com.example.nhatkyduonghuyet.ui.scanner.ScanAlignmentOverlay
 import com.example.nhatkyduonghuyet.ui.scanner.ScanOverlayState
@@ -73,7 +80,7 @@ fun CameraScannerDialog(
 ) {
     val context = LocalContext.current
     val hasDeliveredResult = remember { AtomicBoolean(false) }
-    val stableTracker = remember { StableReadingTracker() }
+    val accumulator = remember { FrameAccumulator() }
 
     var permissionGranted by remember {
         mutableStateOf(
@@ -83,10 +90,13 @@ fun CameraScannerDialog(
     }
     var pendingResult by remember { mutableStateOf<ScannedGlucoseResult?>(null) }
     var liveFields by remember { mutableStateOf<MeterDisplayFields?>(null) }
+    var liveValue by remember { mutableStateOf<String?>(null) }
+    // Luôn đọc mã lỗi mới nhất qua ref, tránh closure cũ trong analyzer.
+    val lastFields = remember { java.util.concurrent.atomic.AtomicReference<MeterDisplayFields?>(null) }
     var hits by remember { mutableStateOf(0) }
     var torchOn by remember { mutableStateOf(false) }
     var cameraControl by remember { mutableStateOf<androidx.camera.core.CameraControl?>(null) }
-    var statusText by remember { mutableStateOf("Đưa màn hình máy đo vào khung và giữ yên…") }
+    var statusText by remember { mutableStateOf(ScanMessages.IDLE_HINT) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -103,8 +113,7 @@ fun CameraScannerDialog(
         if (permissionGranted && pendingResult == null) {
             kotlinx.coroutines.delay(SCAN_FEEDBACK_TIMEOUT_MS)
             if (pendingResult == null) {
-                statusText = "Chưa đọc được. Giữ máy đo cách 15-20cm, tránh lóa, " +
-                    "hoặc bật đèn flash rồi thử lại."
+                statusText = ScanMessages.NO_RESULT_HELP
             }
         }
     }
@@ -164,17 +173,10 @@ fun CameraScannerDialog(
                                     (error.localizedMessage ?: "lỗi không xác định")
                             },
                             onOcrFields = { fields ->
+                                lastFields.set(fields)
                                 liveFields = fields
-                                statusText = fields.errorCode?.let { code ->
-                                    "Máy đo đang báo lỗi $code"
-                                } ?: when {
-                                    fields.glucose == null ->
-                                        "Chưa thấy chỉ số - lồng cả màn hình máy đo vào khung, giữ yên"
-                                    fields.time == null && fields.date == null && !fields.smallTextScanned ->
-                                        "Đang quét toàn chiều cao để tìm mm-dd và hh:mm…"
-                                    fields.time == null && fields.date == null ->
-                                        "Máy đo không hiển thị giờ/ngày - sẽ dùng giờ điện thoại"
-                                    else -> "Đã nhận diện chỉ số, đang kiểm tra độ ổn định…"
+                                if (!hasDeliveredResult.get()) {
+                                    statusText = ScanMessages.hintFor(fields) ?: ScanMessages.LOCKING
                                 }
                             },
                             overlay = { spec ->
@@ -183,11 +185,11 @@ fun CameraScannerDialog(
                                     state = ScanOverlayState(
                                         locked = review != null,
                                         hits = hits,
-                                        required = stableTracker.requiredMatches,
-                                        liveValue = review?.value?.let { AutoImportPipeline.formatMmol(it) },
+                                        required = accumulator.requiredMatches,
+                                        liveValue = review?.value?.let { AutoImportPipeline.formatMmol(it) } ?: liveValue,
                                         meterTime = liveFields?.time?.formatted,
                                         meterDate = liveFields?.date?.dayMonth,
-                                        hint = if (review == null) statusText else null,
+                                        hint = null, // trạng thái hiện ở khung dưới, tránh chữ chồng lên nhau
                                         smallTextSweep = liveFields?.smallTextScanned == true ||
                                             review?.fields?.smallTextScanned == true
                                     )
@@ -195,33 +197,26 @@ fun CameraScannerDialog(
                             },
                             onResult = { result ->
                                 if (hasDeliveredResult.get()) return@GlucoseCameraPreview
-                                // Auto Clean trước khi bỏ phiếu: giá trị ngoài
-                                // ngưỡng 2.0-30.0 hoặc mã lỗi máy đo không được
-                                // xuất hiện ở banner kiểm tra.
-                                val cleaned = AutoImportPipeline.clean(
-                                    raw = result.value,
-                                    meterErrorCode = liveFields?.errorCode
-                                )
-                                when (cleaned) {
-                                    is AutoImportPipeline.CleanResult.Accepted -> {
-                                        val stableValue = stableTracker.offer(cleaned.value)
-                                        if (stableValue != null) {
-                                            hasDeliveredResult.set(true)
-                                            runCatching { cameraControl?.enableTorch(false) }
-                                            pendingResult = result.copy(value = stableValue)
-                                        } else {
-                                            hits = stableTracker.matchCount()
-                                        }
+                                // Cùng pipeline với Dashboard: Auto Clean -> bỏ phiếu;
+                                // frame bị loại sẽ xoá phiếu cũ.
+                                when (val outcome = accumulator.accept(result.value, lastFields.get()?.errorCode)) {
+                                    is FrameOutcome.Nothing -> {
+                                        hits = 0
+                                        liveValue = null
+                                        statusText = ScanMessages.rejectionMessage(outcome.reason, outcome.detail)
                                     }
 
-                                    is AutoImportPipeline.CleanResult.Rejected -> {
-                                        statusText = when (cleaned.reason) {
-                                            AutoImportPipeline.RejectReason.OUT_OF_RANGE ->
-                                                "Ngoài ngưỡng an toàn 2.0-30.0 (${cleaned.detail ?: "-"} mmol/L)"
-                                            AutoImportPipeline.RejectReason.METER_ERROR ->
-                                                "Máy đo đang báo lỗi ${cleaned.detail ?: ""}"
-                                            else -> "Chưa đọc được chỉ số - giữ yên màn hình"
-                                        }
+                                    is FrameOutcome.Progress -> {
+                                        hits = outcome.hits
+                                        liveValue = AutoImportPipeline.formatMmol(outcome.liveValue)
+                                        statusText = ScanMessages.LOCKING
+                                    }
+
+                                    is FrameOutcome.Locked -> {
+                                        hasDeliveredResult.set(true)
+                                        runCatching { cameraControl?.enableTorch(false) }
+                                        hits = outcome.hits
+                                        pendingResult = result.copy(value = outcome.stableValue)
                                     }
                                 }
                             }
@@ -236,12 +231,15 @@ fun CameraScannerDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         TextButton(onClick = onDismiss) {
-                            Text("HỦY", color = Color.White)
+                            Text("HỦY", color = Color.White, maxLines = 1)
                         }
                         Text(
                             text = "Quét máy đo - AI OCR",
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
                         IconButton(onClick = { torchOn = !torchOn }) {
@@ -258,6 +256,7 @@ fun CameraScannerDialog(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
+                            .navigationBarsPadding()
                             .padding(12.dp),
                         color = Color.Black.copy(alpha = 0.72f),
                         contentColor = Color.White,
@@ -268,19 +267,27 @@ fun CameraScannerDialog(
                                 info = info,
                                 onConfirm = { pendingResult?.let(onResult) },
                                 onRescan = {
-                                    stableTracker.clear()
+                                    accumulator.reset()
                                     hasDeliveredResult.set(false)
                                     hits = 0
+                                    liveValue = null
                                     pendingResult = null
-                                    statusText = "Đưa màn hình máy đo vào khung và giữ yên…"
+                                    statusText = ScanMessages.IDLE_HINT
                                 }
                             )
                         } else {
+                            // Cuộn được + giới hạn chiều cao: dòng chẩn đoán dài không
+                            // đẩy chữ ra ngoài màn hình hẹp (A16 ~411dp).
                             Text(
                                 text = statusText,
                                 color = Color.White,
                                 fontSize = 12.sp,
-                                modifier = Modifier.padding(12.dp)
+                                lineHeight = 16.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 96.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(12.dp)
                             )
                         }
                     }
@@ -311,37 +318,50 @@ private fun ScanQuickReviewBanner(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 4.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(verticalAlignment = Alignment.Bottom) {
             Text(
                 text = info.valueText,
-                fontSize = 30.sp,
-                fontWeight = FontWeight.Bold
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
             )
-            Text(" mmol/L", fontSize = 13.sp, color = Color.Gray)
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = info.source + (if (info.confidence >= 0.6f) " • tin cậy cao" else " • nên kiểm tra lại"),
-                fontSize = 11.sp,
-                color = Color.Gray
-            )
+            Text(" mmol/L", fontSize = 13.sp, color = Color.Gray, maxLines = 1)
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("Giờ ${info.time} (${info.timeSource.label})", fontSize = 12.sp)
-            Text("Buổi ${info.sessionLabel}", fontSize = 12.sp)
-            Text(
-                text = if (info.hasDate) "Ngày ${info.dateText} (máy đo)" else "Máy đo không có ngày",
-                fontSize = 12.sp
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onConfirm, modifier = Modifier.weight(1f)) {
-                Text("ĐIỀN VÀO Ô", fontWeight = FontWeight.Bold)
+        Text(
+            text = info.source + (if (info.confidence >= 0.6f) " • tin cậy cao" else " • nên kiểm tra lại"),
+            fontSize = 11.sp,
+            color = Color.Gray,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        // Mỗi thông tin một dòng: không bao giờ tràn ngang trên màn hình hẹp.
+        Text("Giờ ${info.time} (${info.timeSource.label}) • Buổi ${info.sessionLabel}", fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(
+            text = if (info.hasDate) "Ngày ${info.dateText} (máy đo)" else "Máy đo không có ngày",
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Button(
+                onClick = onConfirm,
+                modifier = Modifier.weight(1f),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+            ) {
+                Text("ĐIỀN VÀO Ô", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            OutlinedButton(onClick = onRescan) {
-                Text("QUÉT LẠI", color = MaterialTheme.colorScheme.primary)
+            OutlinedButton(
+                onClick = onRescan,
+                modifier = Modifier.weight(1f),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+            ) {
+                Text("QUÉT LẠI", color = MaterialTheme.colorScheme.primary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }

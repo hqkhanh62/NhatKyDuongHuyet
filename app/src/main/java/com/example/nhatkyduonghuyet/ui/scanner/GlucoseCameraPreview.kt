@@ -1,10 +1,15 @@
 package com.example.nhatkyduonghuyet.ui.scanner
 
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.util.Size
 import androidx.camera.core.CameraControl
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -15,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
@@ -44,14 +50,32 @@ const val SCAN_ANALYSIS_INTERVAL_MS = 250L
 const val FOCUS_REFRESH_INTERVAL_MS = 2_500L
 
 /**
+ * Kích thước (px) của vùng xem và khung xanh, cập nhật mỗi lần bố cục đổi. Analyzer
+ * chạy trên luồng riêng và được tạo đúng một lần, nên nó đọc hình học qua tham
+ * chiếu này thay vì giá trị chụp lúc dựng lần đầu (xoay màn hình / đổi kích thước
+ * dialog sẽ làm ROI lệch nếu dùng số cũ).
+ */
+private data class ScanGeometry(
+    val viewWidthPx: Float,
+    val viewHeightPx: Float,
+    val frameWidthPx: Float,
+    val frameHeightPx: Float
+)
+
+/**
  * Camera preview + green guide frame + hybrid scanning loop, shared by the
  * full-screen scanner and the DayDetail dialog.
  *
  * The guide frame keeps a fixed aspect ratio and its measured on-screen size is
  * translated into the analysis-frame ROI, so both entry points feed the OCR the
- * exact same framing of the meter display. Previously each screen drew a
- * different-sized frame while the analyser always cropped a fixed 0.20..0.80
- * box, which is why the small dialog frame produced much worse readings.
+ * exact same framing of the meter display.
+ *
+ * Vòng phân tích là **tuần tự trên một luồng**: mỗi frame được chuyển thành
+ * bitmap, trả `ImageProxy` ngay, rồi [GlucoseScanner.processHybrid] chạy đồng bộ
+ * và giải phóng mọi bitmap trong `finally`. Analyzer chưa quay về thì CameraX chưa
+ * giao frame mới, nên không cần cổng "đang xử lý" / watchdog riêng - hai thứ từng
+ * là nguồn của lỗi kẹt cổng và recycle bitmap hai lần khiến vòng quét chỉ chạy một
+ * lượt. Kết quả được đẩy về luồng chính theo đúng thứ tự (fields trước, kết quả sau).
  */
 @OptIn(androidx.camera.core.ExperimentalGetImage::class)
 @Composable
@@ -69,28 +93,43 @@ fun GlucoseCameraPreview(
     val lifecycleOwner = LocalLifecycleOwner.current
     val density = LocalDensity.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
-    val isProcessing = remember { AtomicBoolean(false) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val stopped = remember { AtomicBoolean(false) }
-    val lastAttemptAt = remember { AtomicLong(0L) }
+    val lastFrameDoneAt = remember { AtomicLong(0L) }
     val cameraProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+    val analysisRef = remember { AtomicReference<ImageAnalysis?>(null) }
     val cameraControlRef = remember { AtomicReference<CameraControl?>(null) }
     val focusActionRef = remember { AtomicReference<FocusMeteringAction?>(null) }
     val lastFocusRequestAt = remember { AtomicLong(0L) }
     val previewViewRef = remember { AtomicReference<PreviewView?>(null) }
-    // The analyzer lambda is created once, so state it reads must live in refs.
+    val geometryRef = remember { AtomicReference<ScanGeometry?>(null) }
+    // The analyzer lambda is created once, so everything it reads must live in
+    // refs / updated-state holders, otherwise it keeps the first composition's
+    // callbacks (stale `review`, `liveFields`, ViewModel lambdas...).
     val enabledRef = remember { AtomicBoolean(enabled) }
     enabledRef.set(enabled)
+    val torchRef = remember { AtomicBoolean(torchEnabled) }
+    torchRef.set(torchEnabled)
+    val currentOnResult = rememberUpdatedState(onResult)
+    val currentOnOcrFields = rememberUpdatedState(onOcrFields)
+    val currentOnError = rememberUpdatedState(onError)
+    val currentOnCameraReady = rememberUpdatedState(onCameraReady)
 
     DisposableEffect(Unit) {
         onDispose {
             stopped.set(true)
-            cameraProviderRef.get()?.unbindAll()
+            // Order matters: stop frame delivery first, then release the camera,
+            // then the executor. shutdownNow() also interrupts an in-flight
+            // ML Kit wait, which processHybrid treats as "no result".
+            runCatching { analysisRef.getAndSet(null)?.clearAnalyzer() }
+            runCatching { cameraProviderRef.getAndSet(null)?.unbindAll() }
             cameraExecutor.shutdownNow()
+            mainHandler.removeCallbacksAndMessages(null)
         }
     }
 
     DisposableEffect(torchEnabled) {
-        cameraControlRef.get()?.enableTorch(torchEnabled)
+        runCatching { cameraControlRef.get()?.enableTorch(torchEnabled) }
         onDispose { }
     }
 
@@ -103,6 +142,7 @@ fun GlucoseCameraPreview(
         val frameHeightPx = frameWidthPx / SCAN_FRAME_ASPECT_RATIO
         val frameWidthDp = with(density) { frameWidthPx.toDp() }
         val frameHeightDp = with(density) { frameHeightPx.toDp() }
+        geometryRef.set(ScanGeometry(viewWidthPx, viewHeightPx, frameWidthPx, frameHeightPx))
 
         AndroidView(
             factory = { ctx ->
@@ -112,10 +152,13 @@ fun GlucoseCameraPreview(
                 previewViewRef.set(previewView)
                 val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
                 cameraProviderFuture.addListener({
+                    // The composable may already have left composition while the
+                    // provider was starting; binding now would leak an open camera.
+                    if (stopped.get()) return@addListener
                     val provider = try {
                         cameraProviderFuture.get()
                     } catch (e: Exception) {
-                        onError(e)
+                        currentOnError.value(e)
                         return@addListener
                     }
                     cameraProviderRef.set(provider)
@@ -129,92 +172,23 @@ fun GlucoseCameraPreview(
                         .setTargetResolution(Size(1280, 720))
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
-                        .also { analysis ->
-                            analysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                                var proxyClosed = false
-                                try {
-                                    val now = System.currentTimeMillis()
-                                    val shouldAnalyze = enabledRef.get() && !stopped.get() &&
-                                        !isProcessing.get() &&
-                                        now - lastAttemptAt.get() >= SCAN_ANALYSIS_INTERVAL_MS
-
-                                    if (!shouldAnalyze) {
-                                        proxyClosed = true
-                                        imageProxy.close()
-                                        return@setAnalyzer
-                                    }
-                                    lastAttemptAt.set(now)
-                                    if (!isProcessing.compareAndSet(false, true)) {
-                                        proxyClosed = true
-                                        imageProxy.close()
-                                        return@setAnalyzer
-                                    }
-
-                                    // Keep the guide frame in focus for the whole
-                                    // scan (CameraControl is thread-safe).
-                                    val lastFocus = lastFocusRequestAt.get()
-                                    if (now - lastFocus >= FOCUS_REFRESH_INTERVAL_MS &&
-                                        lastFocusRequestAt.compareAndSet(lastFocus, now)
-                                    ) {
-                                        focusActionRef.get()?.let { action ->
-                                            cameraControlRef.get()?.startFocusAndMetering(action)
-                                        }
-                                    }
-
-                                    val bitmap = try {
-                                        imageProxy.toBitmap()
-                                    } catch (e: Exception) {
-                                        null
-                                    }
-                                    if (bitmap == null) {
-                                        isProcessing.set(false)
-                                        proxyClosed = true
-                                        imageProxy.close()
-                                        return@setAnalyzer
-                                    }
-
-                                    val rotation = imageProxy.imageInfo.rotationDegrees
-                                    // Rotated frame dimensions, matching what is displayed.
-                                    val upright = rotation == 90 || rotation == 270
-                                    val imageWidth = if (upright) bitmap.height else bitmap.width
-                                    val imageHeight = if (upright) bitmap.width else bitmap.height
-
-                                    val roi = scanRoiForViewport(
-                                        imageWidth = imageWidth,
-                                        imageHeight = imageHeight,
-                                        viewWidth = viewWidthPx.toInt(),
-                                        viewHeight = viewHeightPx.toInt(),
-                                        frameWidth = frameWidthPx,
-                                        frameHeight = frameHeightPx
-                                    )
-
-                                    scanner.processHybrid(
-                                        bitmap,
-                                        rotation,
-                                        roi,
-                                        onResult = { result ->
-                                            isProcessing.set(false)
-                                            runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
-                                            runCatching { imageProxy.close() }
-                                            if (result != null && !stopped.get()) onResult(result)
-                                        },
-                                        onError = {
-                                            isProcessing.set(false)
-                                            runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
-                                            runCatching { imageProxy.close() }
-                                        },
-                                        onOcrFields = { fields ->
-                                            if (!stopped.get()) onOcrFields(fields)
-                                        }
-                                    )
-                                } catch (e: Exception) {
-                                    isProcessing.set(false)
-                                    if (!proxyClosed) {
-                                        runCatching { imageProxy.close() }
-                                    }
-                                }
-                            }
-                        }
+                    analysisRef.set(imageAnalysis)
+                    imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                        analyzeFrame(
+                            imageProxy = imageProxy,
+                            scanner = scanner,
+                            enabledRef = enabledRef,
+                            stopped = stopped,
+                            lastFrameDoneAt = lastFrameDoneAt,
+                            geometryRef = geometryRef,
+                            lastFocusRequestAt = lastFocusRequestAt,
+                            focusActionRef = focusActionRef,
+                            cameraControlRef = cameraControlRef,
+                            mainHandler = mainHandler,
+                            onOcrFields = { fields -> currentOnOcrFields.value(fields) },
+                            onResult = { result -> currentOnResult.value(result) }
+                        )
+                    }
 
                     try {
                         provider.unbindAll()
@@ -225,18 +199,21 @@ fun GlucoseCameraPreview(
                             imageAnalysis
                         )
                         cameraControlRef.set(camera.cameraControl)
-                        onCameraReady(camera.cameraControl)
+                        runCatching { camera.cameraControl.enableTorch(torchRef.get()) }
+                        currentOnCameraReady.value(camera.cameraControl)
                         // Focus and expose on the guide frame itself, not the
                         // whole scene: a bright room next to a dim LCD used to
                         // wash the digits out. The action is kept and re-armed
                         // from the analyzer (see FOCUS_REFRESH_INTERVAL_MS) so
                         // the meter stays sharp for the whole scan.
                         previewView.post {
+                            if (stopped.get()) return@post
                             val factory = previewView.meteringPointFactory
+                            val frameWidth = geometryRef.get()?.frameWidthPx ?: previewView.width.toFloat()
                             val point = factory.createPoint(
                                 previewView.width / 2f,
                                 previewView.height / 2f,
-                                (frameWidthPx / maxOf(previewView.width, 1)).coerceIn(0.1f, 1f)
+                                (frameWidth / maxOf(previewView.width, 1)).coerceIn(0.1f, 1f)
                             )
                             val action = FocusMeteringAction.Builder(
                                 point,
@@ -246,17 +223,17 @@ fun GlucoseCameraPreview(
                                 .build()
                             focusActionRef.set(action)
                             lastFocusRequestAt.set(System.currentTimeMillis())
-                            camera.cameraControl.startFocusAndMetering(action)
+                            runCatching { camera.cameraControl.startFocusAndMetering(action) }
                         }
                     } catch (error: Exception) {
-                        onError(error)
+                        currentOnError.value(error)
                     }
                 }, ContextCompat.getMainExecutor(ctx))
                 previewView
             },
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(enabled) {
+                .pointerInput(Unit) {
                     detectTapGestures { tap ->
                         requestFocusAt(
                             tap = tap,
@@ -279,6 +256,101 @@ fun GlucoseCameraPreview(
         )
     }
 }
+
+/**
+ * Xử lý đúng một frame của CameraX trên luồng analyzer. Luôn trả `ImageProxy` và
+ * giải phóng bitmap, kể cả khi ném lỗi (kể cả OutOfMemoryError) - vì bất kỳ
+ * ngoại lệ nào lọt ra khỏi analyzer đều làm CameraX dừng giao frame hoặc sập app.
+ */
+@OptIn(androidx.camera.core.ExperimentalGetImage::class)
+private fun analyzeFrame(
+    imageProxy: ImageProxy,
+    scanner: GlucoseScanner,
+    enabledRef: AtomicBoolean,
+    stopped: AtomicBoolean,
+    lastFrameDoneAt: AtomicLong,
+    geometryRef: AtomicReference<ScanGeometry?>,
+    lastFocusRequestAt: AtomicLong,
+    focusActionRef: AtomicReference<FocusMeteringAction?>,
+    cameraControlRef: AtomicReference<CameraControl?>,
+    mainHandler: Handler,
+    onOcrFields: (MeterDisplayFields) -> Unit,
+    onResult: (ScannedGlucoseResult) -> Unit
+) {
+    var bitmap: Bitmap? = null
+    var analysed = false
+    try {
+        val now = System.currentTimeMillis()
+        val geometry = geometryRef.get()
+        val shouldAnalyze = enabledRef.get() && !stopped.get() && geometry != null &&
+            now - lastFrameDoneAt.get() >= SCAN_ANALYSIS_INTERVAL_MS
+        if (!shouldAnalyze || geometry == null) return
+        analysed = true
+
+        // Keep the guide frame in focus for the whole scan (CameraControl is thread-safe).
+        val lastFocus = lastFocusRequestAt.get()
+        if (now - lastFocus >= FOCUS_REFRESH_INTERVAL_MS &&
+            lastFocusRequestAt.compareAndSet(lastFocus, now)
+        ) {
+            focusActionRef.get()?.let { action ->
+                runCatching { cameraControlRef.get()?.startFocusAndMetering(action) }
+            }
+        }
+
+        val rotation = imageProxy.imageInfo.rotationDegrees
+        val frame = imageProxy.toBitmap()
+        bitmap = frame
+        // The pixels are copied: hand the camera buffer back right away so the
+        // preview pipeline never waits on OCR.
+        runCatching { imageProxy.close() }
+
+        // Rotated frame dimensions, matching what is displayed.
+        val upright = rotation == 90 || rotation == 270
+        val roi = scanRoiForViewport(
+            imageWidth = if (upright) frame.height else frame.width,
+            imageHeight = if (upright) frame.width else frame.height,
+            viewWidth = geometry.viewWidthPx.toInt(),
+            viewHeight = geometry.viewHeightPx.toInt(),
+            frameWidth = geometry.frameWidthPx,
+            frameHeight = geometry.frameHeightPx
+        )
+
+        scanner.processHybrid(
+            fullBitmap = frame,
+            rotationDegrees = rotation,
+            roi = roi,
+            onResult = { result ->
+                if (result != null) {
+                    mainHandler.post { if (!stopped.get()) onResult(result) }
+                }
+            },
+            onError = { error ->
+                Log.w(SCAN_TAG, "Frame skipped: ${error.message}")
+                mainHandler.post {
+                    if (!stopped.get()) onOcrFields(MeterDisplayFields(diagnostic = "lỗi: ${error.message}"))
+                }
+            },
+            onOcrFields = { fields ->
+                mainHandler.post { if (!stopped.get()) onOcrFields(fields) }
+            }
+        )
+    } catch (t: Throwable) {
+        Log.w(SCAN_TAG, "Frame analysis failed", t)
+        mainHandler.post {
+            if (!stopped.get()) onOcrFields(MeterDisplayFields(diagnostic = "lỗi: ${t.javaClass.simpleName} ${t.message}"))
+        }
+    } finally {
+        runCatching { imageProxy.close() }
+        runCatching { bitmap?.let { if (!it.isRecycled) it.recycle() } }
+        // Rest period counts from the *end* of a frame that was really analysed.
+        // It must NOT be touched for frames skipped by the throttle: the camera
+        // delivers ~30 frames/s, so refreshing the timestamp on every skipped frame
+        // meant the 250 ms gap never elapsed and no frame was ever analysed.
+        if (analysed) lastFrameDoneAt.set(System.currentTimeMillis())
+    }
+}
+
+private const val SCAN_TAG = "GlucoseScan"
 
 /**
  * Chạm vào màn hình để lấy nét đúng điểm người dùng chọn (tap-to-focus).

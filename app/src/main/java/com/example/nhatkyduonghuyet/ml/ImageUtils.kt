@@ -26,6 +26,9 @@ object ImageUtils {
      */
     private const val MIN_OCR_HEIGHT = 420
 
+    /** Upper bound (pixels) of any upscaled OCR bitmap, ~3 MP = 12 MB ARGB_8888. */
+    private const val MAX_OCR_PIXELS = 3_000_000L
+
     /** Never blow the main crop up more than this, it only adds blur. */
     private const val MAX_UPSCALE = 4f
 
@@ -69,7 +72,16 @@ object ImageUtils {
         if (source.width >= minWidth && source.height >= minHeight) return source
         val widthScale = minWidth.toFloat() / source.width
         val heightScale = minHeight.toFloat() / source.height
-        val scale = maxOf(widthScale, heightScale).coerceAtMost(maxScale)
+        var scale = maxOf(widthScale, heightScale).coerceAtMost(maxScale)
+        // Bound the memory of one OCR bitmap. A tall full-height sweep strip scaled
+        // 2-8x used to reach 15+ MB per frame, four times a second, next to the
+        // camera buffers - an OutOfMemoryError on mid-range phones (which is an
+        // Error, not an Exception, and killed the scanner after a single pass).
+        val sourcePixels = source.width.toLong() * source.height
+        val scaledPixels = sourcePixels * scale.toDouble() * scale.toDouble()
+        if (scaledPixels > MAX_OCR_PIXELS) {
+            scale = Math.sqrt(MAX_OCR_PIXELS.toDouble() / sourcePixels).toFloat()
+        }
         if (scale <= 1.001f) return source
         val targetWidth = (source.width * scale).toInt().coerceAtLeast(1)
         val targetHeight = (source.height * scale).toInt().coerceAtLeast(1)

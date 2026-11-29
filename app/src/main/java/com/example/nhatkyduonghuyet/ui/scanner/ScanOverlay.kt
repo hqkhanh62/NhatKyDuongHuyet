@@ -20,6 +20,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -138,7 +141,7 @@ fun BoxScope.ScanAlignmentOverlay(
             val fraction by transition.animateFloat(
                 initialValue = 0f,
                 targetValue = 1f,
-                animationSpec = infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Reverse),
+                animationSpec = infiniteRepeatable(tween(1600, easing = LinearEasing), RepeatMode.Restart),
                 label = "scanline"
             )
             Box(
@@ -161,11 +164,12 @@ fun BoxScope.ScanAlignmentOverlay(
         modifier = Modifier
             .align(Alignment.Center)
             .offset(y = spec.frameHeight / 2f + 14.dp)
+            .widthIn(max = spec.viewWidth)
             .padding(horizontal = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             state.liveValue?.let { InfoChip(text = "$it mmol/L", emphasis = true) }
             state.meterTime?.let { InfoChip(text = "Giờ $it", emphasis = false) }
             state.meterDate?.let { InfoChip(text = "Ngày $it", emphasis = false) }
@@ -181,6 +185,10 @@ fun BoxScope.ScanAlignmentOverlay(
                 text = it,
                 color = Color.White.copy(alpha = 0.85f),
                 fontSize = 12.sp,
+                lineHeight = 16.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
                 fontWeight = FontWeight.Medium
             )
         }
@@ -231,6 +239,7 @@ private fun InfoChip(text: String, emphasis: Boolean) {
             text = text,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
             fontSize = 12.sp,
+            maxLines = 1,
             fontWeight = if (emphasis) FontWeight.Bold else FontWeight.Medium
         )
     }

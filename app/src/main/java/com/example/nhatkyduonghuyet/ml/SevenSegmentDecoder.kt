@@ -29,9 +29,6 @@ object SevenSegmentDecoder {
     private const val OTSU_MIN = 8
     private const val OTSU_MAX = 247
 
-    /** Mean luminance below this means a dark (backlit) display: invert polarity. */
-    private const val DARK_BG_MEAN = 110f
-
     /** Luminance band above the threshold counted as "weakly lit" segments. */
     private const val GRAY_ZONE = 15f
 
@@ -57,6 +54,11 @@ object SevenSegmentDecoder {
     private const val MIN_COMPONENT_H_FRAC = 0.045f
     private const val MIN_COMPONENT_AREA_PX = 8
     private const val MAX_CLOSING_RADIUS = 5
+    private const val MAX_BLUR_RADIUS = 3
+    private const val MAX_OPENING_RADIUS = 3
+
+    /** A pixel is ink when darker than this fraction of its local background. */
+    private const val ADAPTIVE_INK_RATIO = 0.80f
 
     /**
      * Sampling rectangles sit strictly INSIDE the canonical seven-segment
@@ -99,6 +101,32 @@ object SevenSegmentDecoder {
         val height: Int get() = maxY - minY + 1
         val centerX: Float get() = (minX + maxX) / 2f
         val centerY: Float get() = (minY + maxY) / 2f
+
+        /**
+         * The bezel / LCD frame shows up as a long thin line along the crop border.
+         * No digit looks like that (the narrowest, "1", is under 3:1), and a strip
+         * as tall as the crop would otherwise set the "digit height" for the glyph
+         * filter and make the real digits look like noise.
+         */
+        fun touchesBorder(cropW: Int, cropH: Int): Boolean =
+            minX <= 1 || minY <= 1 || maxX >= cropW - 2 || maxY >= cropH - 2
+
+        fun isBorderStrip(cropW: Int, cropH: Int): Boolean {
+            val touches = minX <= 1 || minY <= 1 || maxX >= cropW - 2 || maxY >= cropH - 2
+            val aspect = maxOf(width, height).toFloat() / maxOf(1, minOf(width, height))
+            return touches && aspect > 5f
+        }
+
+        /**
+         * A wide crop also contains the bezel, which binarizes into one big blob
+         * hugging the border. A real digit never spans more than about half of the
+         * crop in both directions at once, and left in, such a blob becomes the
+         * reference "digit height" that makes the real digits look like noise.
+         */
+        fun isBezelBlock(cropW: Int, cropH: Int): Boolean {
+            val touches = minX <= 1 || minY <= 1 || maxX >= cropW - 2 || maxY >= cropH - 2
+            return touches && width > 0.55f * cropW && height > 0.55f * cropH
+        }
     }
 
     private class Glyph(first: Component) {
@@ -126,47 +154,75 @@ object SevenSegmentDecoder {
      * @return the decoded reading, or null when the frame should be refused.
      */
     fun decode(pixels: IntArray, width: Int, height: Int): Decoding? {
+        // Polarity is not guessed from statistics (mean luminance, Otsu split and
+        // outlier counts all misfire on dim, vignetted or contrast-stretched
+        // photos). Both are tried instead: the common light LCD first, then a
+        // backlit display. A wrong polarity turns the background into one border
+        // blob, which is discarded, so it yields no reading rather than a wrong
+        // one; every digit must still pass the segment classifier on its own.
+        return decodeWithPolarity(pixels, width, height, darkBackground = false)
+            ?: decodeWithPolarity(pixels, width, height, darkBackground = true)
+    }
+
+    private fun decodeWithPolarity(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        darkBackground: Boolean
+    ): Decoding? {
         if (width < MIN_DIM || height < MIN_DIM || pixels.size < width * height) return null
         val total = width * height
 
         // 1. Luminance + Otsu threshold.
-        val lums = IntArray(total)
-        val hist = IntArray(256)
+        val rawLums = IntArray(total)
         for (i in 0 until total) {
             val p = pixels[i]
-            val v = (((p shr 16) and 0xFF) * 299 +
+            rawLums[i] = (((p shr 16) and 0xFF) * 299 +
                 ((p shr 8) and 0xFF) * 587 +
                 (p and 0xFF) * 114) / 1000
-            lums[i] = v
-            hist[v.coerceIn(0, 255)]++
         }
+        // LCD glass photographed in dim light is full of grain (sensor noise plus
+        // the LCD's own texture). Left alone, grains below the Otsu threshold are
+        // fused by the closing step into one huge blob that swallows the digits.
+        // A small box blur averages the grain out while keeping segments (which
+        // are many pixels thick) intact.
+        val lums = boxBlur(rawLums, width, height, (minOf(width, height) / 150).coerceIn(1, MAX_BLUR_RADIUS))
+        val hist = IntArray(256)
+        for (i in 0 until total) hist[lums[i].coerceIn(0, 255)]++
         val threshold = otsu(hist, total)
         if (threshold < OTSU_MIN || threshold > OTSU_MAX) return null
 
-        var sum = 0f
-        for (v in lums) sum += v
-        val darkBackground = sum / total < DARK_BG_MEAN
-
+        // Polarity is a parameter: see [decode].
         // 2. Binarize. "gray" marks weakly lit pixels just past the threshold:
         // a segment that is half-gray makes 8-vs-0 ambiguous and the digit is
         // rejected instead of guessed.
+        // Light display (ink = dark): threshold against the LOCAL background level
+        // rather than one global Otsu value. A global value is dragged around by the
+        // dark bezel and glare inside the crop, and by the grain of a dim photo.
+        val localBackground = if (darkBackground) null else {
+            boxBlur(lums, width, height, (minOf(width, height) / 6).coerceIn(8, 120))
+        }
         val binary = IntArray(total)
         val gray = IntArray(total)
         for (i in 0 until total) {
             val v = lums[i]
-            if (darkBackground) {
+            if (localBackground == null) {
                 binary[i] = if (v > threshold) 1 else 0
                 gray[i] = if (v >= threshold - GRAY_ZONE && v <= threshold) 1 else 0
             } else {
-                binary[i] = if (v <= threshold) 1 else 0
-                gray[i] = if (v > threshold && v <= threshold + GRAY_ZONE) 1 else 0
+                val t = localBackground[i] * ADAPTIVE_INK_RATIO
+                binary[i] = if (v <= t) 1 else 0
+                gray[i] = if (v > t && v <= t + GRAY_ZONE) 1 else 0
             }
         }
 
-        // 3. Morphological closing bridges the hairline gaps between the
-        //    segments of one digit without merging neighbouring digits.
+        // 3. Opening drops the leftover grain (thinner than any segment), then
+        //    closing bridges the hairline gaps between the segments of one digit
+        //    without merging neighbouring digits.
+        val smoothRadius = (minOf(width, height) / 120).coerceIn(1, MAX_OPENING_RADIUS)
+        val despeckled = dilate(erode(binary, width, height, smoothRadius), width, height, smoothRadius)
         val radius = (minOf(width, height) / 70).coerceIn(1, MAX_CLOSING_RADIUS)
-        val closed = closing(binary, width, height, radius)
+        val closed = closing(despeckled, width, height, radius)
 
         // 4. Connected components.
         val components = connectedComponents(closed, width, height)
@@ -175,7 +231,8 @@ object SevenSegmentDecoder {
         val minArea = maxOf(MIN_COMPONENT_AREA_PX, (MIN_COMPONENT_AREA_FRAC * total).toInt())
         val minHeight = maxOf(10, (MIN_COMPONENT_H_FRAC * height).toInt())
         val candidates = components.filter {
-            it.area >= minArea && it.height >= minHeight && it.width >= 2
+            it.area >= minArea && it.height >= minHeight && it.width >= 2 &&
+                !it.isBorderStrip(width, height) && !it.isBezelBlock(width, height)
         }
         if (candidates.isEmpty()) return null
 
@@ -184,7 +241,12 @@ object SevenSegmentDecoder {
         //    between it and the next digit. Parts of one glyph must also be
         //    vertically close, so label text lit together with the digits
         //    (backlit meters) cannot be merged into a glyph.
-        val sorted = candidates.sortedBy { it.minX }
+        // A fragment of bezel / LCD frame cut by the crop edge can look like a "1".
+        // Prefer components that do not touch the border, but keep them all when
+        // that would leave fewer than two (a tight crop legitimately touches).
+        val interior = candidates.filter { !it.touchesBorder(width, height) }
+        val usable = if (interior.size >= 2) interior else candidates
+        val sorted = usable.sortedBy { it.minX }
         val glyphs = mutableListOf<Glyph>()
         for (c in sorted) {
             var placed = false
@@ -357,6 +419,31 @@ object SevenSegmentDecoder {
             }
         }
         return on.toFloat() / count to grayCount.toFloat() / count
+    }
+
+    /** Separable box blur (edge-clamped), O(n) per pass via running sums. */
+    private fun boxBlur(src: IntArray, w: Int, h: Int, r: Int): IntArray {
+        val tmp = IntArray(w * h)
+        val dst = IntArray(w * h)
+        val size = 2 * r + 1
+        for (y in 0 until h) {
+            val base = y * w
+            var sum = 0
+            for (k in -r..r) sum += src[base + k.coerceIn(0, w - 1)]
+            for (x in 0 until w) {
+                tmp[base + x] = sum / size
+                sum += src[base + (x + r + 1).coerceAtMost(w - 1)] - src[base + (x - r).coerceAtLeast(0)]
+            }
+        }
+        for (x in 0 until w) {
+            var sum = 0
+            for (k in -r..r) sum += tmp[k.coerceIn(0, h - 1) * w + x]
+            for (y in 0 until h) {
+                dst[y * w + x] = sum / size
+                sum += tmp[(y + r + 1).coerceAtMost(h - 1) * w + x] - tmp[(y - r).coerceAtLeast(0) * w + x]
+            }
+        }
+        return dst
     }
 
     private fun otsu(hist: IntArray, total: Int): Int {

@@ -1,5 +1,6 @@
 package com.example.nhatkyduonghuyet.ui.scanner
 
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.nhatkyduonghuyet.ai.PredictionOutcome
@@ -13,6 +14,7 @@ import com.example.nhatkyduonghuyet.domain.repository.LogRepository
 import com.example.nhatkyduonghuyet.domain.scanner.AutoImportPipeline
 import com.example.nhatkyduonghuyet.domain.scanner.FieldSource
 import com.example.nhatkyduonghuyet.domain.scanner.FrameAccumulator
+import com.example.nhatkyduonghuyet.domain.scanner.ScanMessages
 import com.example.nhatkyduonghuyet.domain.scanner.FrameOutcome
 import com.example.nhatkyduonghuyet.domain.scanner.GlucoseSession
 import com.example.nhatkyduonghuyet.domain.scanner.ReadingSlot
@@ -27,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -74,37 +77,27 @@ class ScanViewModel @Inject constructor(
                     meterTime = fields.time?.formatted,
                     meterDate = fields.date?.dayMonth,
                     smallTextSweep = fields.smallTextScanned,
-                    hint = fields.errorCode?.let { code -> "Máy đo đang báo lỗi $code" }
-                        ?: when {
-                            fields.glucose == null ->
-                                "Chưa thấy chỉ số - lồng cả màn hình máy đo vào khung, giữ yên"
-                            fields.time == null && fields.date == null ->
-                                if (fields.smallTextScanned) {
-                                    "Máy đo không hiển thị giờ/ngày - sẽ dùng giờ điện thoại"
-                                } else {
-                                    "Đang quét dòng trên cùng để tìm mm-dd và hh:mm…"
-                                }
-                            else -> null
-                        }
+                    hint = ScanMessages.hintFor(fields)
                 )
             )
         }
     }
 
     /** Giá trị mà pixel reader + ML Kit đã thống nhất cho một frame. */
+    @Synchronized
     fun onFrame(result: ScannedGlucoseResult) {
         if (!_state.value.shouldAnalyze) return
         when (val outcome = accumulator.accept(result.value, lastFields.errorCode)) {
             is FrameOutcome.Nothing -> _state.update { state ->
                 state.copy(
-                    statusMessage = rejectionMessage(outcome.reason, outcome.detail),
+                    statusMessage = ScanMessages.rejectionMessage(outcome.reason, outcome.detail),
                     overlay = state.overlay.copy(locked = false, hits = 0, liveValue = null)
                 )
             }
 
             is FrameOutcome.Progress -> _state.update { state ->
                 state.copy(
-                    statusMessage = "Đang khoá chỉ số…",
+                    statusMessage = ScanMessages.LOCKING,
                     overlay = state.overlay.copy(
                         locked = false,
                         hits = outcome.hits,
@@ -121,26 +114,43 @@ class ScanViewModel @Inject constructor(
     private fun lockReading(result: ScannedGlucoseResult, stableValue: Float) {
         _state.update { state ->
             state.copy(
+                isBusy = true,
                 overlay = state.overlay.copy(
                     locked = true,
                     hits = requiredMatches,
                     required = requiredMatches,
                     liveValue = AutoImportPipeline.formatMmol(stableValue)
                 ),
-                statusMessage = null
+                statusMessage = "Đã nhận diện, đang xử lý kết quả…"
             )
         }
         viewModelScope.launch {
-            val draft = buildDraft(result, stableValue)
-            val forecast = provisionalForecastResult(draft)
-            val insight = analyze(draft, forecast)
-            if (_state.value.autoSave) {
-                persist(draft, insight)
-            } else {
+            try {
+                val draft = buildDraft(result, stableValue)
+                val forecast = provisionalForecastResult(draft)
+                val insight = analyze(draft, forecast)
+                if (_state.value.autoSave) {
+                    persist(draft, insight)
+                } else {
+                    _state.update { state ->
+                        state.copy(
+                            isBusy = false,
+                            phase = ScanPhase.Review(draft = draft, insight = insight, forecast = forecast),
+                            statusMessage = null
+                        )
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e("ScanViewModel", "Failed to process stable OCR reading", error)
+                accumulator.reset()
                 _state.update { state ->
                     state.copy(
-                        phase = ScanPhase.Review(draft = draft, insight = insight, forecast = forecast),
-                        statusMessage = null
+                        isBusy = false,
+                        phase = ScanPhase.Scanning,
+                        statusMessage = "Không xử lý được kết quả OCR. Đang tiếp tục quét…",
+                        overlay = ScanOverlayState(required = requiredMatches)
                     )
                 }
             }
@@ -201,7 +211,22 @@ class ScanViewModel @Inject constructor(
             state.copy(phase = phase.copy(isSaving = true))
         }
         viewModelScope.launch {
-            persist(review.draft, review.insight ?: analyze(review.draft, review.forecast))
+            try {
+                persist(review.draft, review.insight ?: analyze(review.draft, review.forecast))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                // Lưu hỏng không được làm sập màn hình quét: quay lại bước kiểm tra để thử lại.
+                Log.e("ScanViewModel", "Failed to save scanned reading", error)
+                _state.update { state ->
+                    val phase = state.phase as? ScanPhase.Review ?: return@update state.copy(isBusy = false)
+                    state.copy(
+                        isBusy = false,
+                        phase = phase.copy(isSaving = false),
+                        statusMessage = "Không lưu được vào nhật ký. Hãy thử lại."
+                    )
+                }
+            }
         }
     }
 
@@ -299,15 +324,22 @@ class ScanViewModel @Inject constructor(
     fun undo() {
         val saved = _state.value.phase as? ScanPhase.Saved ?: return
         viewModelScope.launch {
-            val restore = saved.previousEntry
-            if (restore == null) repository.deleteLog(saved.entry) else repository.insertLog(restore)
-            lastEntries = repository.getAllLogs().first()
-            accumulator.reset()
-            _state.update { state ->
-                state.copy(
-                    phase = ScanPhase.Review(draft = saved.draft, insight = saved.insight),
-                    statusMessage = "Đã hoàn tác - chưa lưu vào nhật ký."
-                )
+            try {
+                val restore = saved.previousEntry
+                if (restore == null) repository.deleteLog(saved.entry) else repository.insertLog(restore)
+                lastEntries = repository.getAllLogs().first()
+                accumulator.reset()
+                _state.update { state ->
+                    state.copy(
+                        phase = ScanPhase.Review(draft = saved.draft, insight = saved.insight),
+                        statusMessage = "Đã hoàn tác - chưa lưu vào nhật ký."
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e("ScanViewModel", "Failed to undo scanned reading", error)
+                _state.update { it.copy(statusMessage = "Không hoàn tác được. Hãy thử lại.") }
             }
         }
     }
@@ -317,6 +349,7 @@ class ScanViewModel @Inject constructor(
         accumulator.reset()
         _state.update { state ->
             state.copy(
+                isBusy = false,
                 phase = ScanPhase.Scanning,
                 statusMessage = null,
                 retrainRequested = false,
@@ -414,27 +447,19 @@ class ScanViewModel @Inject constructor(
     /** Tính lại cảnh báo/HbA1c sau khi người dùng sửa, chỉ áp dụng nếu nháp chưa đổi. */
     private fun refreshInsight(draft: AutoImportPipeline.ScanDraft) {
         viewModelScope.launch {
-            val forecast = provisionalForecastResult(draft)
-            val insight = analyze(draft, forecast)
-            _state.update { state ->
-                val phase = state.phase as? ScanPhase.Review ?: return@update state
-                if (phase.draft != draft) return@update state
-                state.copy(phase = phase.copy(insight = insight, forecast = forecast))
+            try {
+                val forecast = provisionalForecastResult(draft)
+                val insight = analyze(draft, forecast)
+                _state.update { state ->
+                    val phase = state.phase as? ScanPhase.Review ?: return@update state
+                    if (phase.draft != draft) return@update state
+                    state.copy(phase = phase.copy(insight = insight, forecast = forecast))
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e("ScanViewModel", "Failed to refresh scan insight", error)
             }
         }
-    }
-
-    private fun rejectionMessage(
-        reason: AutoImportPipeline.RejectReason,
-        detail: String?
-    ): String = when (reason) {
-        AutoImportPipeline.RejectReason.METER_ERROR ->
-            "Máy đo đang báo lỗi ${detail.orEmpty()} - chờ màn hình hết lỗi để đọc chỉ số."
-        AutoImportPipeline.RejectReason.OUT_OF_RANGE ->
-            "Bỏ qua giá trị nhiễu ${detail.orEmpty()} mmol/L (ngoài ngưỡng an toàn " +
-                "${AutoImportPipeline.formatMmol(GlucosePolicy.MIN_GLUCOSE_MMOL)}" +
-                "-${AutoImportPipeline.formatMmol(GlucosePolicy.MAX_GLUCOSE_MMOL)})."
-        AutoImportPipeline.RejectReason.NOT_FINITE -> "Bỏ qua giá trị OCR không hợp lệ."
-        AutoImportPipeline.RejectReason.NO_VALUE -> "Chưa đọc được chỉ số từ màn hình."
     }
 }

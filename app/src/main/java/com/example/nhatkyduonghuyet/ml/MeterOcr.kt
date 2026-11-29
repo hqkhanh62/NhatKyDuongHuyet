@@ -67,7 +67,9 @@ data class MeterDisplayFields(
     val rawText: String = "",
     val lines: List<OcrLine> = emptyList(),
     /** Da chay them luot quet toan bo chieu cao man hinh de tim dong chu nho. */
-    val smallTextScanned: Boolean = false
+    val smallTextScanned: Boolean = false,
+    /** Chẩn đoán ngắn (pixel reader + văn bản ML Kit) để hiện khi chưa đọc được chỉ số. */
+    val diagnostic: String? = null
 ) {
     val value: Float? get() = glucose?.value
     val hasReading: Boolean get() = glucose != null

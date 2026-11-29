@@ -1,12 +1,14 @@
 package com.example.nhatkyduonghuyet.ml
 
 import android.graphics.Bitmap
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import javax.inject.Inject
+import java.util.concurrent.TimeUnit
 import javax.inject.Singleton
 import kotlin.math.abs
 
@@ -62,6 +64,18 @@ class GlucoseScanner @Inject constructor() {
     }
 
     /**
+     * Phân tích đồng bộ một frame camera. **Phải gọi từ luồng nền** (executor của
+     * CameraX analyzer): hàm chặn tới khi ML Kit xong (tối đa vài giây).
+     *
+     * Đây là pipeline tuần tự một luồng thay cho chuỗi callback lồng 4-5 tầng
+     * trước đây. Lý do: mọi bitmap trung gian có đúng một chủ sở hữu và luôn được
+     * giải phóng trong `finally`, nên không còn tình trạng bitmap bị recycle khi
+     * một lượt ML Kit khác vẫn đang đọc nó, và không còn frame nào "kẹt" giữ
+     * cổng phân tích khiến thanh quét chạy một vòng rồi đứng/thoát.
+     *
+     * Hợp đồng: đúng một trong [onResult] / [onError] được gọi, trên chính luồng
+     * gọi; [fullBitmap] vẫn thuộc về người gọi (hàm này không recycle nó).
+     *
      * @param roi region of the rotated frame the user framed in the green guide.
      *   Passing the real on-screen frame keeps the analysed pixels identical no
      *   matter how large the preview surface is (dialog vs. full screen).
@@ -78,12 +92,17 @@ class GlucoseScanner @Inject constructor() {
     ) {
         var rotated: Bitmap? = null
         var ocrBitmap: Bitmap? = null
-        try {
+        val outcome: Result<Pair<MeterDisplayFields, PixelDisplayReading?>> = try {
             val rotatedBmp = ImageUtils.rotateBitmap(fullBitmap, rotationDegrees)
             rotated = rotatedBmp
 
             // 1. Cắt, tăng tương phản và nâng kích thước vùng khung căn chỉnh
-            val croppedOcr = ImageUtils.prepareOcrBitmap(rotatedBmp, roi)
+            // Đệm thêm quanh khung xanh (hằng số OCR_ROI_PADDING_* trước giờ không được
+            // dùng): cắt mất đáy một chữ số 7 là nó thành 1.
+            val croppedOcr = ImageUtils.prepareOcrBitmap(
+                rotatedBmp,
+                roi.expand(OCR_ROI_PADDING_X, OCR_ROI_PADDING_Y)
+            )
             ocrBitmap = croppedOcr
 
             // 2. Bộ giải mã 7-segment đọc trực tiếp từng thanh LCD
@@ -93,116 +112,71 @@ class GlucoseScanner @Inject constructor() {
                 null
             }
 
-            // 3. ML Kit nhận dạng văn bản trên vùng crop
-            recognizer.process(InputImage.fromBitmap(croppedOcr, 0))
-                .addOnSuccessListener { visionText ->
-                    try {
-                        var fields = fieldsFrom(visionText, allowTextFallback = true)
+            // 3. ML Kit trên vùng crop; hỏng/rỗng thì quét lại toàn khung.
+            val cropText = recognizeBlocking(croppedOcr)
+            var fields = cropText?.let { fieldsFrom(it, allowTextFallback = true) }
 
-                        // Dự phòng quét toàn bộ khung hình nếu vùng crop chưa đọc ra chỉ số
-                        if (fields.glucose == null && pixelResult == null) {
-                            recognizer.process(InputImage.fromBitmap(rotatedBmp, 0))
-                                .addOnSuccessListener { fullVisionText ->
-                                    try {
-                                        val fullFields = fieldsFrom(fullVisionText, allowTextFallback = true)
-                                        val initialVal = initialExtractGlucose(fullVisionText.text)
-                                        val fallbackGlucose = fullFields.glucose ?: initialVal?.let {
-                                            GlucoseReading(
-                                                value = it,
-                                                confidence = INITIAL_OCR_CONFIDENCE,
-                                                fromSpatialLine = false,
-                                                hasUnit = false,
-                                                hasDecimal = true
-                                            )
-                                        }
-                                        fields = fullFields.copy(glucose = fallbackGlucose)
-
-                                        if (shouldRunSweep(fields)) {
-                                            runSmallTextSweep(rotatedBmp, roi, fields, pixelResult, onOcrFields) { res ->
-                                                cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                                onResult(res)
-                                            }
-                                        } else {
-                                            cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                            finishFrame(fields, pixelResult, onOcrFields, onResult)
-                                        }
-                                    } catch (e: Exception) {
-                                        cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                        finishFrame(fields, pixelResult, onOcrFields, onResult)
-                                    }
-                                }
-                                .addOnFailureListener {
-                                    if (shouldRunSweep(fields)) {
-                                        runSmallTextSweep(rotatedBmp, roi, fields, pixelResult, onOcrFields) { res ->
-                                            cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                            onResult(res)
-                                        }
-                                    } else {
-                                        cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                        finishFrame(fields, pixelResult, onOcrFields, onResult)
-                                    }
-                                }
-                        } else {
-                            if (shouldRunSweep(fields)) {
-                                runSmallTextSweep(rotatedBmp, roi, fields, pixelResult, onOcrFields) { res ->
-                                    cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                    onResult(res)
-                                }
-                            } else {
-                                cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                finishFrame(fields, pixelResult, onOcrFields, onResult)
-                            }
+            if (fields == null || (fields.glucose == null && pixelResult == null)) {
+                val fullText = recognizeBlocking(rotatedBmp)
+                if (fullText != null) {
+                    val fullFields = fieldsFrom(fullText, allowTextFallback = true)
+                    fields = if (cropText == null) {
+                        fullFields
+                    } else {
+                        val fallbackGlucose = fullFields.glucose ?: initialExtractGlucose(fullText.text)?.let {
+                            GlucoseReading(
+                                value = it,
+                                confidence = INITIAL_OCR_CONFIDENCE,
+                                fromSpatialLine = false,
+                                hasUnit = false,
+                                hasDecimal = true
+                            )
                         }
-                    } catch (e: Exception) {
-                        cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                        finishFrame(MeterDisplayFields(), pixelResult, onOcrFields, onResult)
+                        fullFields.copy(glucose = fallbackGlucose)
                     }
                 }
-                .addOnFailureListener {
-                    // Dự phòng quét full frame nếu ML Kit crop báo lỗi
-                    try {
-                        recognizer.process(InputImage.fromBitmap(rotatedBmp, 0))
-                            .addOnSuccessListener { fullVisionText ->
-                                try {
-                                    val fields = fieldsFrom(fullVisionText, allowTextFallback = true)
-                                    if (shouldRunSweep(fields)) {
-                                        runSmallTextSweep(rotatedBmp, roi, fields, pixelResult, onOcrFields) { res ->
-                                            cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                            onResult(res)
-                                        }
-                                    } else {
-                                        cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                        finishFrame(fields, pixelResult, onOcrFields, onResult)
-                                    }
-                                } catch (e: Exception) {
-                                    cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                    finishFrame(MeterDisplayFields(), pixelResult, onOcrFields, onResult)
-                                }
-                            }
-                            .addOnFailureListener { error ->
-                                cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                                onError(error)
-                            }
-                    } catch (e: Exception) {
-                        cleanupBitmaps(rotatedBmp, fullBitmap, croppedOcr)
-                        onError(e)
-                    }
+            }
+
+            if (fields == null && pixelResult == null) {
+                Result.failure(IllegalStateException("ML Kit không đọc được frame"))
+            } else {
+                var resolved = fields ?: MeterDisplayFields()
+                // 4. Lượt quét chữ nhỏ toàn chiều cao (mm-dd / hh:mm), có throttle.
+                if (shouldRunSweep(resolved)) {
+                    resolved = runSmallTextSweep(rotatedBmp, roi, resolved)
                 }
-        } catch (e: Exception) {
-            cleanupBitmaps(rotated, fullBitmap, ocrBitmap)
-            onError(e)
+                Result.success(resolved to pixelResult)
+            }
+        } catch (t: Throwable) {
+            // Kể cả OutOfMemoryError: một frame hỏng không được phép làm sập camera.
+            Result.failure(if (t is Exception) t else RuntimeException(t))
+        } finally {
+            releaseBitmap(ocrBitmap)
+            if (rotated !== fullBitmap) releaseBitmap(rotated)
         }
+
+        outcome.fold(
+            onSuccess = { (fields, pixelResult) -> finishFrame(fields, pixelResult, onOcrFields, onResult) },
+            onFailure = { error -> runCatching { onError(error as? Exception ?: RuntimeException(error)) } }
+        )
     }
 
-    private fun cleanupBitmaps(rotated: Bitmap?, fullBitmap: Bitmap, ocrBitmap: Bitmap?) {
-        try {
-            if (ocrBitmap != null && !ocrBitmap.isRecycled) {
-                ocrBitmap.recycle()
-            }
-            if (rotated != null && rotated != fullBitmap && !rotated.isRecycled) {
-                rotated.recycle()
-            }
-        } catch (_: Exception) {}
+    /** ML Kit đồng bộ với hạn chót; null khi lỗi hoặc quá thời gian (không ném). */
+    private fun recognizeBlocking(bitmap: Bitmap): Text? = try {
+        Tasks.await(
+            recognizer.process(InputImage.fromBitmap(bitmap, 0)),
+            ML_KIT_TIMEOUT_SECONDS,
+            TimeUnit.SECONDS
+        )
+    } catch (e: InterruptedException) {
+        Thread.currentThread().interrupt()
+        null
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun releaseBitmap(bitmap: Bitmap?) {
+        runCatching { if (bitmap != null && !bitmap.isRecycled) bitmap.recycle() }
     }
 
     /**
@@ -238,44 +212,24 @@ class GlucoseScanner @Inject constructor() {
     private fun runSmallTextSweep(
         rotated: Bitmap,
         displayRoi: NormalizedRect,
-        base: MeterDisplayFields,
-        pixelResult: PixelDisplayReading?,
-        onOcrFields: (MeterDisplayFields) -> Unit,
-        onResult: (ScannedGlucoseResult?) -> Unit
-    ) {
+        base: MeterDisplayFields
+    ): MeterDisplayFields {
         var sweepBitmap: Bitmap? = null
         try {
-            val sweepRoi = smallTextSweepRoi(displayRoi)
-            val bitmap = ImageUtils.prepareSmallTextBitmap(rotated, sweepRoi)
+            val bitmap = ImageUtils.prepareSmallTextBitmap(rotated, smallTextSweepRoi(displayRoi))
             sweepBitmap = bitmap
-            recognizer.process(InputImage.fromBitmap(bitmap, 0))
-                .addOnSuccessListener { sweepText ->
-                    try {
-                        val extra = MeterTextParser.parseSmallText(
-                            rawText = sweepText.text,
-                            lines = toLines(sweepText),
-                            includeGlucose = true
-                        )
-                        val merged = MeterTextParser.merge(base, extra)
-                        finishFrame(merged, pixelResult, onOcrFields, onResult)
-                    } catch (e: Exception) {
-                        finishFrame(base, pixelResult, onOcrFields, onResult)
-                    } finally {
-                        recycleBitmap(bitmap)
-                    }
-                }
-                .addOnFailureListener {
-                    recycleBitmap(bitmap)
-                    finishFrame(base, pixelResult, onOcrFields, onResult)
-                }
+            val sweepText = recognizeBlocking(bitmap) ?: return base
+            val extra = MeterTextParser.parseSmallText(
+                rawText = sweepText.text,
+                lines = toLines(sweepText),
+                includeGlucose = true
+            )
+            return MeterTextParser.merge(base, extra)
         } catch (e: Exception) {
-            recycleBitmap(sweepBitmap)
-            finishFrame(base, pixelResult, onOcrFields, onResult)
+            return base
+        } finally {
+            releaseBitmap(sweepBitmap)
         }
-    }
-
-    private fun recycleBitmap(bitmap: Bitmap?) {
-        if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
     }
 
     private fun finishFrame(
@@ -284,8 +238,14 @@ class GlucoseScanner @Inject constructor() {
         onOcrFields: (MeterDisplayFields) -> Unit,
         onResult: (ScannedGlucoseResult?) -> Unit
     ) {
-        onOcrFields(fields)
-        onResult(combineHybrid(pixelResult, fields))
+        // UI callbacks are supplied by Compose/ViewModel code. A callback must
+        // never be allowed to abort the frame completion path: the CameraX
+        // analyzer releases its in-flight guard only after onResult returns.
+        val pixelText = pixelResult?.let { "px=${it.raw}@${"%.2f".format(java.util.Locale.US, it.confidence)}" } ?: "px=none"
+        val ocrText = fields.rawText.replace('\n', ' ').trim().take(36)
+        runCatching { onOcrFields(fields.copy(diagnostic = "$pixelText ocr='$ocrText'")) }
+        val result = runCatching { combineHybrid(pixelResult, fields) }.getOrNull()
+        runCatching { onResult(result) }
     }
 
     /** Continues scanning missing display fields, with a throttle to limit ML work. */
@@ -350,6 +310,14 @@ class GlucoseScanner @Inject constructor() {
             }
         }
 
+        // ML Kit Latin gần như không đọc được chữ số bảy thanh. Decoder đã tự loại
+        // mọi kết quả dưới READING_CONFIDENCE, và bộ biểu quyết 4/6 frame phía sau
+        // chặn nhiễu, nên pixel một mình đủ tin cậy. Trước đây ngưỡng 0.85 ở đây
+        // vứt cả những lần đọc đúng (0.78-0.85) -> quét mãi không ra chỉ số.
+        if (pixel != null && mlKit == null) {
+            return pixelResult(pixel, fields)
+        }
+
         // Hai nguồn lệch nhau nhiều: thà để người dùng xác nhận tay còn hơn đoán.
         if (pixel != null && mlKit != null && abs(pixel.value - mlKit.value) > HYBRID_TOLERANCE) {
             return null
@@ -388,6 +356,9 @@ class GlucoseScanner @Inject constructor() {
 }
 
 private const val NANOS_PER_MILLI = 1_000_000L
+
+/** Hạn chót cho mỗi lượt ML Kit trong một frame; quá hạn thì bỏ frame, không treo camera. */
+private const val ML_KIT_TIMEOUT_SECONDS = 3L
 
 /** Quy tắc OCR camera nguyên bản từ commit 583e8da. */
 private val INITIAL_GLUCOSE_REGEX = Regex("\\b(\\d{1,2}\\.\\d)\\b")

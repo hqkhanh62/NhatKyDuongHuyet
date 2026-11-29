@@ -48,7 +48,7 @@ object MeterTextParser {
     private val LABELLED_TIME =
         Regex("(?<![\\d:.])((?:[01]?\\d|2[0-3]))[.:]([0-5]\\d)(?::([0-5]\\d))?(?![\\d:])")
     private val MERIDIEM_TIME = Regex(
-        "(?<!\\d)(1[0-2]|[1-9])[:.]([0-5]\\d)\\s*([AP])\\.?\\s*M?(?![0-9A-Za-z])",
+        "(?<!\\d)(1[0-2]|[1-9])[\\:.]([0-5]\\d)\\s*([AP])\\.?\\s*M?(?![0-9A-Za-z])",
         RegexOption.IGNORE_CASE
     )
 
@@ -67,19 +67,19 @@ object MeterTextParser {
      * bằng dấu chấm chỉ được sửa khi cả hai vế đủ 2 chữ số ("09.23", "14.35").
      */
     private val NUMERIC_PAIR = Regex(
-        "[0-9OoQlIi|]{1,2}\\s*[:;\\-]\\s*[0-9OoSsZzGbBlIi|]{1,2}(?:\\s*[:;.\\-]\\s*[0-9OoSsZz]{1,2})?"
+        "[0-9OoQlIi|]{1,2}\\s*[\\:;\\-]\\s*[0-9OoSsZzGbBlIi|]{1,2}(?:\\s*[\\:;.\\-]\\s*[0-9OoSsZz]{1,2})?"
     )
     private val NUMERIC_PAIR_DOT = Regex("[0-9OoQDlIi]{2}\\.\\s*[0-9OoSsZzGbB]{2}")
     /** "09-2314:35" - hai trường dính liền vì ML Kit không thấy khoảng trắng. */
-    private val GLUED_DATE_TIME = Regex("(\\d{1,2}[-/.]\\d{1,2})(\\d{1,2}[:;]\\d{2})")
-    private val GLUED_TIME_DATE = Regex("(\\d{1,2}[:;]\\d{2})(\\d{1,2}[-/.]\\d{1,2})")
+    private val GLUED_DATE_TIME = Regex("(\\d{1,2}[-/.]\\d{1,2})(\\d{1,2}[\\:;]\\d{2})")
+    private val GLUED_TIME_DATE = Regex("(\\d{1,2}[\\:;]\\d{2})(\\d{1,2}[-/.]\\d{1,2})")
     /** Cặp số dính liền: xoá giờ trước khi tìm ngày, chỉ dùng : và ; để dấu "."
      *  không ăn mất ngày dạng "09.23". */
     private val LOOSE_TIME_STRIP =
-        Regex("(?<![\\d:;])([0-9OoQlIi|]{1,2})\\s*[:;]\\s*([0-5][0-9OoSsZz])(?:\\s*[:;]\\s*\\d{1,2})?(?![\\d:])")
+        Regex("(?<![\\d:;])([0-9OoQlIi|]{1,2})\\s*[\\:;]\\s*([0-5][0-9OoSsZz])(?:\\s*[\\:;]\\s*\\d{1,2})?(?![\\d:])")
     /** Giờ ở dòng chữ nhỏ: chấp nhận ";" hoặc "." thay cho ":" vì LCD mờ dễ nhầm. */
     private val LOOSE_TIME =
-        Regex("(?<![\\d:])([0-9OoQlIi|]{1,2})\\s*[:;.]\\s*([0-5][0-9OoSsZz]){1}(?:\\s*[:;.]\\s*\\d{1,2})?(?![\\d:])")
+        Regex("(?<![\\d:])([0-9OoQlIi|]{1,2})\\s*[\\:;.]\\s*([0-5][0-9OoSsZz]){1}(?:\\s*[\\:;.]\\s*\\d{1,2})?(?![\\d:])")
     private val DIGIT_MAP = mapOf(
         'O' to '0', 'o' to '0', 'Q' to '0', 'q' to '0', 'D' to '0',
         'l' to '1', 'I' to '1', 'i' to '1', '|' to '1', '!' to '1',

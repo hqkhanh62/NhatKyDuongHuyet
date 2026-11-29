@@ -42,3 +42,6 @@ dashboard_show.txt
 nâng cấp.txt
 local.properties.backup
 *.py
+
+# JVM crash dumps
+replay_pid*.log
