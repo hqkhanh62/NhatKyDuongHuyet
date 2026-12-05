@@ -2,7 +2,7 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ "master", "main", "arena/**", "fix/camera-ocr-full-height" ]
+    branches: [ "master", "main", "arena/**", "fix/camera-ocr-full-height", "fix/ocr-sync-daydetail-a16" ]
   pull_request:
     branches: [ "master", "main" ]
   workflow_dispatch:
