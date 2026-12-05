@@ -127,8 +127,10 @@ class ScanViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 val draft = buildDraft(result, stableValue)
-                val forecast = provisionalForecastResult(draft)
-                val insight = analyze(draft, forecast)
+                // Dự báo/cảnh báo chỉ là phần phụ: lỗi TFLite hay model không được
+                // chặn việc ghi chỉ số vào nhật ký.
+                val forecast = bestEffort("provisional forecast") { provisionalForecastResult(draft) }
+                val insight = bestEffort("insight") { analyze(draft, forecast) }
                 if (_state.value.autoSave) {
                     persist(draft, insight)
                 } else {
@@ -142,19 +144,33 @@ class ScanViewModel @Inject constructor(
                 }
             } catch (error: CancellationException) {
                 throw error
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 Log.e("ScanViewModel", "Failed to process stable OCR reading", error)
                 accumulator.reset()
                 _state.update { state ->
                     state.copy(
                         isBusy = false,
                         phase = ScanPhase.Scanning,
-                        statusMessage = "Không xử lý được kết quả OCR. Đang tiếp tục quét…",
+                        statusMessage = "Không lưu được chỉ số: ${error.javaClass.simpleName}: " +
+                            "${error.message.orEmpty().take(80)}. Đang tiếp tục quét…",
                         overlay = ScanOverlayState(required = requiredMatches)
                     )
                 }
             }
         }
+    }
+
+    /**
+     * Chạy bước phụ trợ; lỗi (kể cả Error như UnsatisfiedLinkError của TFLite)
+     * chỉ được log, trả null. Huỷ coroutine vẫn được ném lại.
+     */
+    private suspend fun <T> bestEffort(label: String, block: suspend () -> T): T? = try {
+        block()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Throwable) {
+        Log.e("ScanViewModel", "Best-effort step failed: $label", error)
+        null
     }
 
     private suspend fun buildDraft(
@@ -169,7 +185,7 @@ class ScanViewModel @Inject constructor(
         } else {
             lastFields
         }
-        lastEntries = repository.getAllLogs().first()
+        lastEntries = bestEffort("load logs for draft") { repository.getAllLogs().first() } ?: lastEntries
         return AutoImportPipeline.draft(
             value = stableValue,
             fields = fields,
@@ -212,10 +228,10 @@ class ScanViewModel @Inject constructor(
         }
         viewModelScope.launch {
             try {
-                persist(review.draft, review.insight ?: analyze(review.draft, review.forecast))
+                persist(review.draft, review.insight ?: bestEffort("insight") { analyze(review.draft, review.forecast) })
             } catch (error: CancellationException) {
                 throw error
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 // Lưu hỏng không được làm sập màn hình quét: quay lại bước kiểm tra để thử lại.
                 Log.e("ScanViewModel", "Failed to save scanned reading", error)
                 _state.update { state ->
@@ -223,7 +239,7 @@ class ScanViewModel @Inject constructor(
                     state.copy(
                         isBusy = false,
                         phase = phase.copy(isSaving = false),
-                        statusMessage = "Không lưu được vào nhật ký. Hãy thử lại."
+                        statusMessage = "Không lưu được vào nhật ký (${error.javaClass.simpleName}: ${error.message.orEmpty().take(80)}). Hãy thử lại."
                     )
                 }
             }
@@ -236,13 +252,13 @@ class ScanViewModel @Inject constructor(
     ) {
         _state.update { it.copy(isBusy = true, statusMessage = "Đang lưu vào nhật ký…") }
         // Đọc lại nhật ký tại thời điểm lưu: người dùng có thể vừa sửa tay ô khác.
-        lastEntries = repository.getAllLogs().first()
+        lastEntries = bestEffort("load logs for save") { repository.getAllLogs().first() } ?: lastEntries
         when (val plan = AutoImportPipeline.plan(draft, lastEntries)) {
             is AutoImportPipeline.ImportPlan.Duplicate -> {
                 accumulator.reset()
                 // Tách lời gọi suspend ra ngoài update {} để khối cập nhật state
                 // chỉ còn tính toán thuần tuý.
-                val previewForecast = provisionalForecastResult(draft)
+                val previewForecast = bestEffort("preview forecast") { provisionalForecastResult(draft) }
                 _state.update { state ->
                     state.copy(
                         isBusy = false,
@@ -277,27 +293,31 @@ class ScanViewModel @Inject constructor(
     ) {
         repository.insertLog(entry)
 
-        val allEntries = repository.getAllLogs().first()
+        // Từ đây bản ghi ĐÃ nằm trong DB. Mọi bước AI phía sau chỉ là phụ trợ:
+        // lỗi ở đó không được biến thành "không lưu được".
+        val allEntries = bestEffort("reload logs") { repository.getAllLogs().first() } ?: (historyBeforeSave + entry)
         lastEntries = allEntries
-        // Buffer LSTM phải nhìn thấy đúng bản ghi vừa lưu.
         val measurements = GlucoseMetrics.chronologicalMeasurements(allEntries)
-        val outcome = realtimePredictor.refresh(measurements)
+        val outcome = bestEffort("realtime refresh") { realtimePredictor.refresh(measurements) }
         val forecast = if (outcome is PredictionOutcome.Success) outcome.value else null
         val nextPrediction = forecast?.nextPrediction
         // Cảnh báo + HbA1c tính trên lịch sử CHƯA gồm bản ghi mới, vì
-        // ScanInsightEngine tự cộng chỉ số vừa quét vào ngày đang lưu: dùng
-        // dữ liệu sau khi lưu sẽ tính hai lần cùng một giá trị.
-        val insight = insightBeforeSave ?: ScanInsightEngine.analyze(
-            value = draft.value,
-            session = draft.session,
-            slot = draft.slot,
-            entries = historyBeforeSave,
-            date = draft.date,
-            forecastNext = nextPrediction?.next
-        )
+        // ScanInsightEngine tự cộng chỉ số vừa quét vào ngày đang lưu.
+        val insight = insightBeforeSave
+            ?: bestEffort("insight after save") {
+                ScanInsightEngine.analyze(
+                    value = draft.value,
+                    session = draft.session,
+                    slot = draft.slot,
+                    entries = historyBeforeSave,
+                    date = draft.date,
+                    forecastNext = nextPrediction?.next
+                )
+            }
+            ?: ScanInsight.empty()
 
-        val retrainRequested = aiRepository.checkRetrainStatus()
-        aiRepository.autoCalibrate()
+        val retrainRequested = bestEffort("retrain status") { aiRepository.checkRetrainStatus() } ?: false
+        bestEffort("auto calibrate") { aiRepository.autoCalibrate() }
 
         _state.update { state ->
             state.copy(

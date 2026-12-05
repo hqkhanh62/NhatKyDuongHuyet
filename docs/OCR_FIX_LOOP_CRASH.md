@@ -83,3 +83,8 @@ Quy tắc cho code sau này: không bao giờ viết `[:` trong regex; test ch�
 - `CameraScannerDialog`: bỏ `StableReadingTracker` riêng, dùng `FrameAccumulator`/`FrameOutcome` như Dashboard (frame bị loại xoá phiếu cũ; mã lỗi máy đo đọc qua ref mới nhất, không còn closure cũ); hiện chỉ số live + dòng chẩn đoán.
 - Layout cho ~411dp: tiêu đề/nút `maxLines=1` + ellipsis, banner xác nhận mỗi thông tin một dòng, 2 nút chia đều `weight(1f)`, khung trạng thái cuộn được (tối đa 96dp), `navigationBarsPadding()` ở dialog và Dashboard, overlay hint căn giữa tối đa 4 dòng, chip `maxLines=1`.
 - Test mới: `ScanMessagesTest`.
+
+## Patch 7 – Tự lưu không ghi vào database
+- Nguyên nhân: ở chế độ "Tự lưu", dự báo LSTM/phân tích được chạy TRƯỚC khi ghi DB và nằm chung `try/catch (Exception)`. Lỗi ở bước AI (kể cả `Error` như UnsatisfiedLinkError của TFLite) làm bỏ qua việc lưu, hoặc sập coroutine.
+- Sửa: `ScanViewModel.bestEffort{}` bọc mọi bước phụ (forecast, insight, reload logs, refresh LSTM, retrain, calibrate); DB được ghi trước. Sau `insertLog` lỗi AI không còn biến thành "không lưu được" (fallback `ScanInsight.empty()`).
+- Lỗi thật (nếu có) hiện trên màn hình quét: `Không lưu được chỉ số: <Lớp lỗi>: <thông điệp>`.
