@@ -96,3 +96,9 @@ Quy tắc cho code sau này: không bao giờ viết `[:` trong regex; test ch�
 - `GlucoseScanner`: kết quả pixel luôn thắng ML Kit cho cùng trường; diagnostic hiện thêm `sr=<...>`.
 - `SessionEntryCard` (DayDetail): máy đo không có giờ thì dùng giờ hệ thống thay vì để trống giờ của bản ghi.
 - Test mới: `StatusRowTest` (6 test), toàn bộ 27 test của decoder đạt.
+
+## Patch 9 – Chữ số nghiêng (italic) và ảnh gốc cho dòng ngày/giờ
+- Kiểm thử 9 ảnh chụp màn hình quét thật: số lớn `7.2` ở ảnh Dashboard trước đây pixel không đọc được (ML Kit trả 9.0 sai). Nguyên nhân: màn hình On Call Plus dùng chữ số nghiêng nên các hình chữ nhật lấy mẫu chuẩn trượt khỏi thanh B/C; chữ "1" nghiêng bị đọc thành 3.
+- `classifyGlyph` thử nhiều độ nghiêng (0, ±0,12, ±0,20, ±0,28 chiều cao), giữ kết quả tin cậy nhất; độ nghiêng chỉ thắng khi hơn ít nhất 0,08 để ảnh mờ không "khớp nhầm". "1" nghiêng nhận ra bằng bề ngang hàng điểm ảnh (`maxRowExtent`).
+- Dòng ngày/giờ đọc trên ảnh crop GỐC (không tăng tương phản) vì tăng tương phản làm `6:05` thành `8:05`.
+- Test mới: `reads italic leaning digits`; 28 test của decoder đạt.

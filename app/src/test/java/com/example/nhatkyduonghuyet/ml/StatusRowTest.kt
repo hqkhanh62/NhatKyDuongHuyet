@@ -105,4 +105,22 @@ class StatusRowTest {
         assertNull(StatusRowMapper.date(bad, 2026, 12, 1))
         assertTrue(StatusRowMapper.date(SevenSegmentDecoder.StatusRow(11, 30, null, null, null, 0.9f, ""), 2026, 12, 7)!!.iso == "2026-11-30")
     }
+
+    @Test
+    fun `reads italic leaning digits`() {
+        val (px, w, h) = render("12-05", "9:07", big = "7.2")
+        // Nghiêng phải ở phía trên: dịch mỗi hàng theo (y - tâm) * 0,2.
+        val out = IntArray(w * h) { argb(190) }
+        for (y in 0 until h) {
+            val shift = ((220 - y) * 0.2f).toInt()
+            for (x in 0 until w) {
+                val nx = x + shift
+                if (nx in 0 until w) out[y * w + nx] = px[y * w + x]
+            }
+        }
+        val row = SevenSegmentDecoder.decodeStatusRow(out, w, h)!!
+        assertEquals(12, row.month); assertEquals(5, row.day)
+        assertEquals(9, row.hour); assertEquals(7, row.minute)
+        assertEquals(7.2f, SevenSegmentDecoder.decode(out, w, h)!!.value, 0.001f)
+    }
 }

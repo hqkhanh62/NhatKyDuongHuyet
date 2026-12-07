@@ -114,8 +114,15 @@ class GlucoseScanner @Inject constructor() {
 
             // 2b. Dòng ngày/giờ nhỏ: đọc bằng điểm ảnh vì ML Kit đọc chữ số bảy thanh
             // cỡ nhỏ rất kém (12-05 thành 05/02, giờ không ra).
+            // Dùng ảnh gốc chưa tăng tương phản: tăng tương phản làm hai thanh gần nhau
+            // dính lại ở chữ nhỏ (6 thành 8).
             val statusRow = try {
-                pixelReader.processStatusRow(croppedOcr)
+                val plain = ImageUtils.cropNormalized(rotatedBmp, roi.expand(OCR_ROI_PADDING_X, OCR_ROI_PADDING_Y))
+                try {
+                    pixelReader.processStatusRow(plain)
+                } finally {
+                    if (plain !== rotatedBmp && !plain.isRecycled) plain.recycle()
+                }
             } catch (e: Exception) {
                 null
             }

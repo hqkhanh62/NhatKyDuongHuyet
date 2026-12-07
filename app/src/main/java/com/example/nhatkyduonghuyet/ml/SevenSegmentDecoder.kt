@@ -610,25 +610,64 @@ object SevenSegmentDecoder {
 
     private class DigitReading(val digit: Int, val confidence: Float)
 
+    /** Độ nghiêng thử (phần của chiều cao glyph): LCD kiểu chữ nghiêng (italic). */
+    private const val LEAN_MARGIN = 0.08f
+    private const val LEAN_ONE_MAX_ROW_FRAC = 0.33f
+    private val LEAN_CANDIDATES = floatArrayOf(0f, 0.12f, -0.12f, 0.20f, -0.20f, 0.28f, -0.28f)
+
+    /**
+     * Phân loại một glyph. Màn hình On Call Plus dùng chữ số nghiêng: lấy mẫu theo
+     * hình chữ nhật chuẩn sẽ trượt các thanh (7 thành 2, 1 thành 3). Vì vậy thử
+     * vài độ nghiêng và giữ kết quả tin cậy nhất; hoà thì ưu tiên ít nghiêng hơn.
+     */
     private fun classifyGlyph(
         binary: IntArray,
         gray: IntArray,
         width: Int,
         glyph: Glyph
     ): DigitReading? {
-        val w = glyph.width
         val h = glyph.height
-        if (h.toFloat() / maxOf(1, w) >= NARROW_ONE_ASPECT) {
-            // The two right-hand bars of "1" produce a solid narrow block;
-            // segment sampling cannot see a "1" shape inside it.
+        var best: DigitReading? = null
+        for (lean in LEAN_CANDIDATES) {
+            val candidate = classifyGlyphWithLean(binary, gray, width, glyph, lean * h) ?: continue
+            // Nghiêng chỉ thắng khi tốt hơn rõ rệt: ảnh mờ dễ "khớp nhầm" khi có thêm tham số.
+            if (best == null || candidate.confidence > best.confidence + LEAN_MARGIN) best = candidate
+        }
+        return best
+    }
+
+    private fun classifyGlyphWithLean(
+        binary: IntArray,
+        gray: IntArray,
+        width: Int,
+        glyph: Glyph,
+        lean: Float
+    ): DigitReading? {
+        val h = glyph.height
+        val w = glyph.width - kotlin.math.abs(lean).toInt()
+        if (w < 2) return null
+        if (lean != 0f && h.toFloat() / maxOf(1, w) >= NARROW_ONE_ASPECT) {
+            // A leaning "1" only looks narrow once the lean is removed, so it is
+            // a little less certain than an upright one.
+            // Một chữ "7" nghiêng cũng hẹp sau khi bỏ độ nghiêng; phân biệt bằng bề
+            // ngang thật của từng hàng điểm ảnh: "1" mảnh ở mọi hàng, "7" có thanh A rộng.
+            if (maxRowExtent(binary, width, glyph) <= LEAN_ONE_MAX_ROW_FRAC * h) {
+                return DigitReading(1, 0.90f)
+            }
+            // Không phải "1": tiếp tục lấy mẫu từng thanh theo độ nghiêng này.
+        } else if (h.toFloat() / maxOf(1, w) >= NARROW_ONE_ASPECT) {
             return DigitReading(1, 0.95f)
         }
+        val centerX = (glyph.minX + glyph.maxX) / 2f
         val active = mutableSetOf<Segment>()
         var maxGray = 0f
         for ((segment, r) in SAMPLE_RECTS) {
-            val x0 = (glyph.minX + r[0] * w).toInt()
+            val vMid = (r[1] + r[3]) / 2f
+            val rowCenter = centerX + lean * (0.5f - vMid)
+            val left = rowCenter - w / 2f
+            val x0 = (left + r[0] * w).toInt()
             val y0 = (glyph.minY + r[1] * h).toInt()
-            val x1 = (glyph.minX + r[2] * w).toInt()
+            val x1 = (left + r[2] * w).toInt()
             val y1 = (glyph.minY + r[3] * h).toInt()
             val (onRatio, grayRatio) = ratioIn(binary, gray, width, x0, y0, x1, y1)
             if (onRatio >= SEGMENT_ON_THRESHOLD) {
@@ -659,6 +698,24 @@ object SevenSegmentDecoder {
         if (maxGray > 0.20f) confidence *= GRAY_PENALTY
         if (confidence < DIGIT_CONFIDENCE) return null
         return DigitReading(bestDigit, confidence)
+    }
+
+    /** Bề ngang lớn nhất (minX..maxX của điểm mực) trên một hàng bất kỳ của glyph. */
+    private fun maxRowExtent(binary: IntArray, width: Int, glyph: Glyph): Int {
+        var best = 0
+        for (y in glyph.minY..glyph.maxY) {
+            var lo = Int.MAX_VALUE
+            var hi = -1
+            val row = y * width
+            for (x in glyph.minX..glyph.maxX) {
+                if (binary[row + x] == 1) {
+                    if (x < lo) lo = x
+                    if (x > hi) hi = x
+                }
+            }
+            if (hi >= lo) best = maxOf(best, hi - lo + 1)
+        }
+        return best
     }
 
     /** Lit-pixel and weak-pixel ratios inside an absolute pixel rectangle. */
