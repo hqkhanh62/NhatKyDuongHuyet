@@ -112,6 +112,14 @@ class GlucoseScanner @Inject constructor() {
                 null
             }
 
+            // 2b. Dòng ngày/giờ nhỏ: đọc bằng điểm ảnh vì ML Kit đọc chữ số bảy thanh
+            // cỡ nhỏ rất kém (12-05 thành 05/02, giờ không ra).
+            val statusRow = try {
+                pixelReader.processStatusRow(croppedOcr)
+            } catch (e: Exception) {
+                null
+            }
+
             // 3. ML Kit trên vùng crop; hỏng/rỗng thì quét lại toàn khung.
             val cropText = recognizeBlocking(croppedOcr)
             var fields = cropText?.let { fieldsFrom(it, allowTextFallback = true) }
@@ -140,11 +148,14 @@ class GlucoseScanner @Inject constructor() {
             if (fields == null && pixelResult == null) {
                 Result.failure(IllegalStateException("ML Kit không đọc được frame"))
             } else {
-                var resolved = fields ?: MeterDisplayFields()
+                var resolved = applyStatusRow(fields ?: MeterDisplayFields(), statusRow)
                 // 4. Lượt quét chữ nhỏ toàn chiều cao (mm-dd / hh:mm), có throttle.
                 if (shouldRunSweep(resolved)) {
-                    resolved = runSmallTextSweep(rotatedBmp, roi, resolved)
+                    resolved = applyStatusRow(runSmallTextSweep(rotatedBmp, roi, resolved), statusRow)
                 }
+                resolved = resolved.copy(
+                    diagnostic = statusRow?.let { "sr=${it.raw}" }
+                )
                 Result.success(resolved to pixelResult)
             }
         } catch (t: Throwable) {
@@ -159,6 +170,23 @@ class GlucoseScanner @Inject constructor() {
             onSuccess = { (fields, pixelResult) -> finishFrame(fields, pixelResult, onOcrFields, onResult) },
             onFailure = { error -> runCatching { onError(error as? Exception ?: RuntimeException(error)) } }
         )
+    }
+
+    /** Ngày/giờ đọc bằng điểm ảnh luôn thắng kết quả ML Kit của cùng trường. */
+    private fun applyStatusRow(
+        fields: MeterDisplayFields,
+        row: SevenSegmentDecoder.StatusRow?
+    ): MeterDisplayFields {
+        if (row == null) return fields
+        val now = java.util.Calendar.getInstance()
+        val time = StatusRowMapper.time(row, now.get(java.util.Calendar.HOUR_OF_DAY) * 60 + now.get(java.util.Calendar.MINUTE))
+        val date = StatusRowMapper.date(
+            row,
+            now.get(java.util.Calendar.YEAR),
+            now.get(java.util.Calendar.MONTH) + 1,
+            now.get(java.util.Calendar.DAY_OF_MONTH)
+        )
+        return fields.copy(time = time ?: fields.time, date = date ?: fields.date)
     }
 
     /** ML Kit đồng bộ với hạn chót; null khi lỗi hoặc quá thời gian (không ném). */
@@ -243,7 +271,8 @@ class GlucoseScanner @Inject constructor() {
         // analyzer releases its in-flight guard only after onResult returns.
         val pixelText = pixelResult?.let { "px=${it.raw}@${"%.2f".format(java.util.Locale.US, it.confidence)}" } ?: "px=none"
         val ocrText = fields.rawText.replace('\n', ' ').trim().take(36)
-        runCatching { onOcrFields(fields.copy(diagnostic = "$pixelText ocr='$ocrText'")) }
+        val statusText = fields.diagnostic?.let { " $it" }.orEmpty()
+        runCatching { onOcrFields(fields.copy(diagnostic = "$pixelText$statusText ocr='$ocrText'")) }
         val result = runCatching { combineHybrid(pixelResult, fields) }.getOrNull()
         runCatching { onResult(result) }
     }

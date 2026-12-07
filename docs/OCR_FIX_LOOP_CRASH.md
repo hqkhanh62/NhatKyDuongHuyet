@@ -88,3 +88,11 @@ Quy tắc cho code sau này: không bao giờ viết `[:` trong regex; test ch�
 - Nguyên nhân: ở chế độ "Tự lưu", dự báo LSTM/phân tích được chạy TRƯỚC khi ghi DB và nằm chung `try/catch (Exception)`. Lỗi ở bước AI (kể cả `Error` như UnsatisfiedLinkError của TFLite) làm bỏ qua việc lưu, hoặc sập coroutine.
 - Sửa: `ScanViewModel.bestEffort{}` bọc mọi bước phụ (forecast, insight, reload logs, refresh LSTM, retrain, calibrate); DB được ghi trước. Sau `insertLog` lỗi AI không còn biến thành "không lưu được" (fallback `ScanInsight.empty()`).
 - Lỗi thật (nếu có) hiện trên màn hình quét: `Không lưu được chỉ số: <Lớp lỗi>: <thông điệp>`.
+
+## Patch 8 – Đọc ngày/giờ trên màn hình máy đo bằng điểm ảnh
+- Nguyên nhân: ngày (mm-dd) và giờ (h:mm AM/PM) chỉ được đọc qua ML Kit; ML Kit đọc chữ số bảy thanh cỡ nhỏ rất kém (12-05 thành 05/02, giờ không ra) nên bản ghi thiếu ngày/giờ.
+- `SevenSegmentDecoder.decodeStatusRow`: tìm dòng chữ số nhỏ ở nửa trên khung, gom mảnh thành glyph (chữ "1" hay bị tách đôi), tách nhóm ngày/giờ theo khoảng trống lớn nhất, tách tháng/ngày theo dấu gạch, đọc A/P của AM/PM qua nét phải phía dưới. Kiểm thử trên 2 ảnh chụp thật: `11-30 8:58 PM` và `11-30 6:05 AM` đọc đúng.
+- `StatusRowMapper`: đổi sang `MeterTime`/`MeterDate` (năm hiện tại, lùi 1 năm nếu ngày rơi vào tương lai; không đọc được AM/PM thì chọn nửa ngày gần giờ hiện tại).
+- `GlucoseScanner`: kết quả pixel luôn thắng ML Kit cho cùng trường; diagnostic hiện thêm `sr=<...>`.
+- `SessionEntryCard` (DayDetail): máy đo không có giờ thì dùng giờ hệ thống thay vì để trống giờ của bản ghi.
+- Test mới: `StatusRowTest` (6 test), toàn bộ 27 test của decoder đạt.

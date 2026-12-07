@@ -240,8 +240,12 @@ fun SessionEntryCard(
                     }
                     // Giờ lấy từ màn hình máy đo được ưu tiên; đã có giờ thì giữ.
                     val scannedTime = AutoImportPipeline.normalizeTime(result.time)
-                    if (updatedEntry.time.isNullOrBlank() && scannedTime != null) {
-                        updatedEntry = updatedEntry.copy(time = scannedTime)
+                    // Máy đo không đọc được giờ thì dùng giờ hệ thống: bản ghi không được
+                    // để trống giờ (biểu đồ/phiên theo giờ bỏ qua bản ghi thiếu giờ).
+                    if (updatedEntry.time.isNullOrBlank()) {
+                        updatedEntry = updatedEntry.copy(
+                            time = scannedTime ?: SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                        )
                     }
                     updatedEntry = updatedEntry.copy(
                         note = appendScanNote(updatedEntry.note, result, field, scannedTime != null)

@@ -44,4 +44,26 @@ class PixelGlucoseReader {
             PixelDisplayReading(raw = it.raw, value = it.value, confidence = it.confidence)
         }
     }
+
+    /** Dòng ngày/giờ nhỏ phía trên màn hình; cần phân giải cao hơn số lớn. */
+    fun processStatusRow(roi: Bitmap): SevenSegmentDecoder.StatusRow? {
+        if (roi.width <= 0 || roi.height <= 0) return null
+        val source = if (roi.width > STATUS_MAX_WIDTH) {
+            val scale = STATUS_MAX_WIDTH.toFloat() / roi.width
+            Bitmap.createScaledBitmap(roi, STATUS_MAX_WIDTH, (roi.height * scale).toInt().coerceAtLeast(1), true)
+        } else {
+            roi
+        }
+        try {
+            val pixels = IntArray(source.width * source.height)
+            source.getPixels(pixels, 0, source.width, 0, 0, source.width, source.height)
+            return SevenSegmentDecoder.decodeStatusRow(pixels, source.width, source.height)
+        } finally {
+            if (source !== roi && !source.isRecycled) source.recycle()
+        }
+    }
+
+    private companion object {
+        const val STATUS_MAX_WIDTH = 920
+    }
 }

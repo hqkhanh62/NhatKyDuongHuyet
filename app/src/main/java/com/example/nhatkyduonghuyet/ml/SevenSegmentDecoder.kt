@@ -60,6 +60,10 @@ object SevenSegmentDecoder {
     /** A pixel is ink when darker than this fraction of its local background. */
     private const val ADAPTIVE_INK_RATIO = 0.80f
 
+    /** Chữ nhỏ mỏng hơn nên ngưỡng mực nới hơn một chút so với số lớn. */
+    private const val STATUS_INK_RATIO = 0.84f
+    private const val STATUS_CLOSING_RADIUS = 2
+
     /**
      * Sampling rectangles sit strictly INSIDE the canonical seven-segment
      * geometry so adjacent segments cannot bleed into each other's sample
@@ -337,6 +341,271 @@ object SevenSegmentDecoder {
         if (confidence < READING_CONFIDENCE) return null
 
         return Decoding(raw = raw, value = value, confidence = confidence)
+    }
+
+    // ---------------------------------------------------------------------
+    // Dòng trạng thái (mm-dd bên trái, h:mm AM/PM bên phải)
+    // ---------------------------------------------------------------------
+
+    enum class Meridiem { AM, PM }
+
+    /** Ngày/giờ đọc từ dòng trạng thái nhỏ phía trên của màn hình máy đo. */
+    data class StatusRow(
+        val month: Int?,
+        val day: Int?,
+        val hour: Int?,
+        val minute: Int?,
+        val meridiem: Meridiem?,
+        val confidence: Float,
+        val raw: String
+    ) {
+        val hasDate: Boolean get() = month != null && day != null
+        val hasTime: Boolean get() = hour != null && minute != null
+    }
+
+    /**
+     * Đọc dòng mm-dd / h:mm bằng cùng bộ phân loại bảy thanh dùng cho số lớn.
+     *
+     * ML Kit rất hay đọc sai hoặc bỏ sót chữ số bảy thanh cỡ nhỏ (12-05 thành
+     * 05/02, giờ không ra), nên dòng này được đọc thẳng từ điểm ảnh. Đây chỉ là
+     * nguồn bổ sung: trả null khi không chắc, người gọi sẽ dùng giờ hệ thống.
+     */
+    fun decodeStatusRow(pixels: IntArray, width: Int, height: Int): StatusRow? =
+        decodeStatusRowWithPolarity(pixels, width, height, darkBackground = false)
+            ?: decodeStatusRowWithPolarity(pixels, width, height, darkBackground = true)
+
+    private fun decodeStatusRowWithPolarity(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        darkBackground: Boolean
+    ): StatusRow? {
+        if (width < 64 || height < 64 || pixels.size < width * height) return null
+        val total = width * height
+        val rawLums = IntArray(total)
+        for (i in 0 until total) {
+            val p = pixels[i]
+            rawLums[i] = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+        }
+        val lums = boxBlur(rawLums, width, height, 1)
+        val hist = IntArray(256)
+        for (i in 0 until total) hist[lums[i].coerceIn(0, 255)]++
+        val threshold = otsu(hist, total)
+        if (threshold < OTSU_MIN || threshold > OTSU_MAX) return null
+
+        val localBackground = if (darkBackground) null else {
+            boxBlur(lums, width, height, (minOf(width, height) / 6).coerceIn(8, 120))
+        }
+        val binary = IntArray(total)
+        val gray = IntArray(total)
+        for (i in 0 until total) {
+            val v = lums[i]
+            if (localBackground == null) {
+                binary[i] = if (v > threshold) 1 else 0
+                gray[i] = if (v >= threshold - GRAY_ZONE && v <= threshold) 1 else 0
+            } else {
+                val t = localBackground[i] * STATUS_INK_RATIO
+                binary[i] = if (v <= t) 1 else 0
+                gray[i] = if (v > t && v <= t + GRAY_ZONE) 1 else 0
+            }
+        }
+        // Nét chữ nhỏ mỏng: lọc hạt và nối khe bằng nhân nhỏ, tránh dính hai chữ số.
+        val despeckled = dilate(erode(binary, width, height, 1), width, height, 1)
+        val closed = closing(despeckled, width, height, STATUS_CLOSING_RADIUS)
+
+        val components = connectedComponents(closed, width, height)
+            .filter { it.area >= 6 && !it.isBorderStrip(width, height) && !it.isBezelBlock(width, height) }
+        if (components.size < 4) return null
+
+        // Chữ số trạng thái: nửa trên của khung, cao khoảng 6-22% chiều cao khung.
+        val minH = (0.05f * height).toInt().coerceAtLeast(8)
+        val maxH = (0.24f * height).toInt()
+        // Chữ "1" hay bị tách đôi (thanh B và C cách nhau một khe), mỗi nửa thấp hơn
+        // ngưỡng chiều cao; vì vậy gom mảnh thành glyph TRƯỚC rồi mới lọc theo cỡ.
+        val minFragment = (0.02f * height).toInt().coerceAtLeast(5)
+        val fragments = components.filter { it.height >= minFragment && it.width >= 2 && it.centerY < 0.5f * height }
+        if (fragments.size < 3) return null
+
+        val sorted = fragments.sortedBy { it.minX }
+        val allGlyphs = mutableListOf<Glyph>()
+        for (c in sorted) {
+            var placed = false
+            for (g in allGlyphs) {
+                val overlap = minOf(g.maxX, c.maxX) - maxOf(g.minX, c.minX) + 1
+                val minWidth = minOf(g.width, c.width)
+                val vGap = maxOf(g.minY - c.maxY, c.minY - g.maxY)
+                // Không gộp quá cao: chữ số dòng trạng thái nằm ngay trên số lớn và
+                // trùng cột với nó, gộp vào sẽ nuốt mất chữ số.
+                val mergedHeight = maxOf(g.maxY, c.maxY) - minOf(g.minY, c.minY) + 1
+                if (minWidth > 0 && overlap >= 0.35f * minWidth &&
+                    vGap <= 0.5f * minOf(g.height, c.height) && mergedHeight <= maxH
+                ) {
+                    g.add(c)
+                    placed = true
+                    break
+                }
+            }
+            if (!placed) allGlyphs.add(Glyph(c))
+        }
+        val glyphs = allGlyphs.filter { it.height in minH..maxH }
+        if (glyphs.size < 3) return null
+
+        // Hàng chữ: nhóm glyph có cùng cỡ và cùng độ cao; chọn hàng có nhiều chữ số nhất.
+        data class Row(val glyphs: List<Glyph>, val digitHeight: Float)
+        var bestRow: Row? = null
+        for (anchor in glyphs) {
+            val h0 = anchor.height.toFloat()
+            val members = glyphs.filter {
+                // Chữ "1" chỉ gồm thanh B và C nên thấp hơn các chữ số khác.
+                val narrowOne = it.height.toFloat() / it.width >= NARROW_ONE_ASPECT &&
+                    it.height >= 0.6f * h0 && it.height <= 1.15f * h0
+                (kotlin.math.abs(it.height - h0) <= 0.28f * h0 || narrowOne) &&
+                    kotlin.math.abs(it.centerY() - anchor.centerY()) <= 0.45f * h0
+            }
+            if (members.size >= 3 && (bestRow == null || members.size > bestRow.glyphs.size)) {
+                bestRow = Row(members.sortedBy { it.minX }, h0)
+            }
+        }
+        val row = bestRow ?: return null
+        val digitH = row.glyphs.map { it.height }.sorted()[row.glyphs.size / 2].toFloat()
+
+        // Phân loại từng chữ số; glyph không phải chữ số bị bỏ.
+        class Digit(val glyph: Glyph, val value: Int, val confidence: Float)
+        val digits = row.glyphs.mapNotNull { g ->
+            classifyGlyph(closed, gray, width, g)?.let { Digit(g, it.digit, it.confidence) }
+        }
+        if (digits.size < 3) return null
+
+        // Tách nhóm ngày (trái) và giờ (phải) bằng khoảng trống lớn nhất.
+        var splitAfter = -1
+        var largestGap = 0f
+        for (i in 0 until digits.size - 1) {
+            val gap = (digits[i + 1].glyph.minX - digits[i].glyph.maxX).toFloat()
+            if (gap > largestGap) {
+                largestGap = gap
+                splitAfter = i
+            }
+        }
+        val hasTwoGroups = splitAfter >= 0 && largestGap >= 1.4f * digitH
+        val dateDigits: List<Digit>
+        val timeDigits: List<Digit>
+        if (hasTwoGroups) {
+            dateDigits = digits.subList(0, splitAfter + 1)
+            timeDigits = digits.subList(splitAfter + 1, digits.size)
+        } else {
+            return null
+        }
+
+        // Ngày mm-dd: dấu gạch là thành phần dẹt ở giữa chiều cao chữ số.
+        var month: Int? = null
+        var day: Int? = null
+        if (dateDigits.size in 3..4) {
+            val dashX = components.firstOrNull { c ->
+                c.width >= 0.30f * digitH && c.height <= 0.30f * digitH &&
+                    c.centerX > dateDigits.first().glyph.maxX && c.centerX < dateDigits.last().glyph.minX &&
+                    kotlin.math.abs(c.centerY - dateDigits.first().glyph.centerY()) <= 0.30f * digitH
+            }?.centerX
+            val monthDigits: List<Digit>
+            val dayDigits: List<Digit>
+            if (dashX != null) {
+                monthDigits = dateDigits.filter { it.glyph.centerX < dashX }
+                dayDigits = dateDigits.filter { it.glyph.centerX > dashX }
+            } else if (dateDigits.size == 4) {
+                monthDigits = dateDigits.subList(0, 2)
+                dayDigits = dateDigits.subList(2, 4)
+            } else {
+                monthDigits = emptyList()
+                dayDigits = emptyList()
+            }
+            if (monthDigits.size in 1..2 && dayDigits.size in 1..2) {
+                val m = monthDigits.fold(0) { a, d -> a * 10 + d.value }
+                val d = dayDigits.fold(0) { a, x -> a * 10 + x.value }
+                if (m in 1..12 && d in 1..31) {
+                    month = m
+                    day = d
+                }
+            }
+        }
+
+        // Giờ h:mm: hai chữ số cuối là phút, phần trước là giờ.
+        var hour: Int? = null
+        var minute: Int? = null
+        if (timeDigits.size in 3..4) {
+            val h = timeDigits.dropLast(2).fold(0) { a, d -> a * 10 + d.value }
+            val m = timeDigits.takeLast(2).fold(0) { a, d -> a * 10 + d.value }
+            if (h in 0..23 && m in 0..59) {
+                hour = h
+                minute = m
+            }
+        }
+
+        // AM/PM: chữ cái nhỏ ngay bên phải chữ số cuối của giờ.
+        var meridiem: Meridiem? = null
+        if (hour != null) {
+            val last = timeDigits.last().glyph
+            val letters = connectedComponentsAfter(components, last, digitH)
+            if (letters != null) meridiem = classifyMeridiem(closed, gray, width, letters)
+        }
+
+        if (month == null && hour == null) return null
+        val used = (if (month != null) dateDigits else emptyList()) + (if (hour != null) timeDigits else emptyList())
+        val confidence = used.map { it.confidence }.average().toFloat()
+        if (confidence < READING_CONFIDENCE - 0.08f) return null
+        val raw = buildString {
+            if (month != null) append("%02d-%02d".format(java.util.Locale.US, month, day))
+            if (hour != null) append(" %d:%02d".format(java.util.Locale.US, hour, minute) + (meridiem?.name?.let { " $it" } ?: ""))
+        }
+        return StatusRow(month, day, hour, minute, meridiem, confidence, raw)
+    }
+
+    private fun Glyph.centerY(): Float = (minY + maxY) / 2f
+
+    /**
+     * Chữ AM/PM: khối nhỏ bên phải số cuối của giờ. Hai chữ cái thường dính liền
+     * thành một khối, nên lấy nửa trái của khối làm chữ cái đầu (A hoặc P).
+     */
+    private fun connectedComponentsAfter(components: List<Component>, last: Glyph, digitH: Float): Glyph? {
+        val blob = components.filter {
+            it.minX > last.maxX && it.minX - last.maxX <= 1.5f * digitH &&
+                it.height in (0.20f * digitH).toInt()..(0.85f * digitH).toInt() &&
+                it.width >= 0.25f * digitH &&
+                it.centerY > last.minY - 0.1f * digitH && it.centerY < last.maxY + 0.3f * digitH
+        }.minByOrNull { it.minX } ?: return null
+        val isPair = blob.width >= 1.3f * blob.height
+        val first = Component().apply {
+            minX = blob.minX
+            maxX = if (isPair) blob.minX + blob.width / 2 - 1 else blob.maxX
+            minY = blob.minY
+            maxY = blob.maxY
+            area = blob.area
+        }
+        return Glyph(first)
+    }
+
+    /**
+     * Chữ cái nhỏ chỉ cao ~25px nên các hình chữ nhật mẫu mỏng của chữ số lớn không
+     * đủ điểm ảnh. Phân biệt A/P bằng một dấu hiệu duy nhất: nét phải phía DƯỚI.
+     * A có nét phải liền cả chiều cao, P chỉ có nửa trên. Không chắc thì trả null.
+     */
+    private fun classifyMeridiem(binary: IntArray, gray: IntArray, width: Int, letter: Glyph): Meridiem? {
+        val w = letter.width
+        val h = letter.height
+        if (w < 3 || h < 5) return null
+        fun ratio(x0: Float, y0: Float, x1: Float, y1: Float): Float = ratioIn(
+            binary, gray, width,
+            (letter.minX + x0 * w).toInt(), (letter.minY + y0 * h).toInt(),
+            (letter.minX + x1 * w).toInt(), (letter.minY + y1 * h).toInt()
+        ).first
+        val topRight = ratio(0.55f, 0.05f, 1.0f, 0.45f)
+        val bottomRight = ratio(0.55f, 0.55f, 1.0f, 0.95f)
+        val left = ratio(0.0f, 0.05f, 0.45f, 0.95f)
+        if (topRight < 0.15f || left < 0.25f) return null
+        val r = bottomRight / topRight
+        return when {
+            r >= 0.75f -> Meridiem.AM
+            r <= 0.45f -> Meridiem.PM
+            else -> null
+        }
     }
 
     private class DigitReading(val digit: Int, val confidence: Float)
