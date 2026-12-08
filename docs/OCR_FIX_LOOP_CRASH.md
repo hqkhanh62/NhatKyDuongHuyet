@@ -102,3 +102,8 @@ Quy tắc cho code sau này: không bao giờ viết `[:` trong regex; test ch�
 - `classifyGlyph` thử nhiều độ nghiêng (0, ±0,12, ±0,20, ±0,28 chiều cao), giữ kết quả tin cậy nhất; độ nghiêng chỉ thắng khi hơn ít nhất 0,08 để ảnh mờ không "khớp nhầm". "1" nghiêng nhận ra bằng bề ngang hàng điểm ảnh (`maxRowExtent`).
 - Dòng ngày/giờ đọc trên ảnh crop GỐC (không tăng tương phản) vì tăng tương phản làm `6:05` thành `8:05`.
 - Test mới: `reads italic leaning digits`; 28 test của decoder đạt.
+
+## Patch 10 – DayDetail chỉ quét chỉ số đường huyết
+- Bấm icon máy ảnh ở ô đường huyết trong DayDetail: màn hình AI OCR chỉ nhận dạng chỉ số và điền vào ô tương ứng; bỏ qua nhận dạng ngày/giờ.
+- `GlucoseScanner.processHybrid(glucoseOnly = true)`: không đọc dòng ngày/giờ bằng điểm ảnh, không chạy lượt quét chữ nhỏ, xoá time/date khỏi kết quả. `GlucoseCameraPreview(glucoseOnly)` truyền cờ xuống; Dashboard giữ nguyên (đọc cả ngày/giờ).
+- `CameraScannerDialog`: bỏ chip giờ/ngày và hint "đang quét dòng trên cùng"; banner chỉ hiện chỉ số. `SessionEntryCard`: chỉ ghi chỉ số vào ô; giờ bản ghi giữ nguyên (chưa có thì dùng giờ điện thoại); ghi chú không còn nhắc giờ.

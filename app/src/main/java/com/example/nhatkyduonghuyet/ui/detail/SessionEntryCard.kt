@@ -238,17 +238,16 @@ fun SessionEntryCard(
                             logEntry.copy(bgAfter = stored)
                         }
                     }
-                    // Giờ lấy từ màn hình máy đo được ưu tiên; đã có giờ thì giữ.
-                    val scannedTime = AutoImportPipeline.normalizeTime(result.time)
-                    // Máy đo không đọc được giờ thì dùng giờ hệ thống: bản ghi không được
-                    // để trống giờ (biểu đồ/phiên theo giờ bỏ qua bản ghi thiếu giờ).
+                    // DayDetail chỉ lấy chỉ số đường huyết; ngày/giờ trên màn hình máy đo bị bỏ qua.
+                    // Bản ghi chưa có giờ thì dùng giờ điện thoại (bản ghi thiếu giờ bị
+                    // biểu đồ/phiên theo giờ bỏ qua).
                     if (updatedEntry.time.isNullOrBlank()) {
                         updatedEntry = updatedEntry.copy(
-                            time = scannedTime ?: SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                            time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
                         )
                     }
                     updatedEntry = updatedEntry.copy(
-                        note = appendScanNote(updatedEntry.note, result, field, scannedTime != null)
+                        note = appendScanNote(updatedEntry.note, result, field)
                     )
                     logEntry = updatedEntry
                     statusHint = "Đã điền ${result.value.toInputText()} mmol/L bằng AI Camera OCR."
@@ -285,12 +284,10 @@ fun SessionEntryCard(
 private fun appendScanNote(
     existing: String?,
     result: ScannedGlucoseResult,
-    field: String,
-    hasMeterTime: Boolean
+    field: String
 ): String {
     val source = if (result.source == "PIXEL") "đọc điểm ảnh" else "ML Kit"
-    val timeNote = if (hasMeterTime) "giờ máy đo" else "giờ hệ thống"
-    val tag = "AI Camera OCR ($source, ${if (field == "bgBefore") "trước ăn" else "sau ăn"}, $timeNote)"
+    val tag = "AI Camera OCR ($source, ${if (field == "bgBefore") "trước ăn" else "sau ăn"})"
     val clean = existing?.trim().orEmpty()
     return when {
         clean.isEmpty() -> tag

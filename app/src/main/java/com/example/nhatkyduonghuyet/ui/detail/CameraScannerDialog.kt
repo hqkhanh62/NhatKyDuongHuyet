@@ -118,19 +118,12 @@ fun CameraScannerDialog(
         }
     }
 
-    val systemTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+    // Từ DayDetail chỉ lấy chỉ số đường huyết: ngày/giờ do bản ghi đang mở quyết định.
     val resolved = pendingResult?.let { result ->
-        val meterTime = result.fields.time?.formatted
-        val time = meterTime ?: systemTime
         QuickReviewInfo(
             valueText = AutoImportPipeline.formatMmol(result.value),
-            time = time,
-            timeSource = if (meterTime != null) FieldSource.METER else FieldSource.SYSTEM,
-            sessionLabel = GlucoseSession.fromTime(time)?.label ?: "-",
             source = result.source,
-            confidence = result.confidence,
-            hasDate = result.date != null,
-            dateText = result.fields.date?.dayMonth
+            confidence = result.confidence
         )
     }
 
@@ -167,6 +160,7 @@ fun CameraScannerDialog(
                             modifier = Modifier.fillMaxSize(),
                             enabled = review == null,
                             torchEnabled = torchOn,
+                            glucoseOnly = true,
                             onCameraReady = { cameraControl = it },
                             onError = { error ->
                                 statusText = "Không thể mở camera: " +
@@ -176,7 +170,7 @@ fun CameraScannerDialog(
                                 lastFields.set(fields)
                                 liveFields = fields
                                 if (!hasDeliveredResult.get()) {
-                                    statusText = ScanMessages.hintFor(fields) ?: ScanMessages.LOCKING
+                                    statusText = ScanMessages.hintFor(fields, glucoseOnly = true) ?: ScanMessages.LOCKING
                                 }
                             },
                             overlay = { spec ->
@@ -187,11 +181,10 @@ fun CameraScannerDialog(
                                         hits = hits,
                                         required = accumulator.requiredMatches,
                                         liveValue = review?.value?.let { AutoImportPipeline.formatMmol(it) } ?: liveValue,
-                                        meterTime = liveFields?.time?.formatted,
-                                        meterDate = liveFields?.date?.dayMonth,
+                                        meterTime = null,
+                                        meterDate = null,
                                         hint = null, // trạng thái hiện ở khung dưới, tránh chữ chồng lên nhau
-                                        smallTextSweep = liveFields?.smallTextScanned == true ||
-                                            review?.fields?.smallTextScanned == true
+                                        smallTextSweep = false
                                     )
                                 )
                             },
@@ -265,7 +258,12 @@ fun CameraScannerDialog(
                         if (info != null) {
                             ScanQuickReviewBanner(
                                 info = info,
-                                onConfirm = { pendingResult?.let(onResult) },
+                                onConfirm = {
+                                    pendingResult?.let {
+                                        // Chỉ trả chỉ số: bỏ ngày/giờ phòng khi còn sót lại.
+                                        onResult(it.copy(date = null, time = null, fields = it.fields.copy(date = null, time = null)))
+                                    }
+                                },
                                 onRescan = {
                                     accumulator.reset()
                                     hasDeliveredResult.set(false)
@@ -299,16 +297,11 @@ fun CameraScannerDialog(
 
 private data class QuickReviewInfo(
     val valueText: String,
-    val time: String,
-    val timeSource: FieldSource,
-    val sessionLabel: String,
     val source: String,
-    val confidence: Float,
-    val hasDate: Boolean,
-    val dateText: String?
+    val confidence: Float
 )
 
-/** Banner xác nhận nhanh trong đối thoại: chỉ số + giờ/ngày AI tự điền. */
+/** Banner xác nhận nhanh trong đối thoại: chỉ hiện chỉ số đường huyết đã khoá. */
 @Composable
 private fun ScanQuickReviewBanner(
     info: QuickReviewInfo,
@@ -337,12 +330,10 @@ private fun ScanQuickReviewBanner(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
-        // Mỗi thông tin một dòng: không bao giờ tràn ngang trên màn hình hẹp.
-        Text("Giờ ${info.time} (${info.timeSource.label}) • Buổi ${info.sessionLabel}", fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         Text(
-            text = if (info.hasDate) "Ngày ${info.dateText} (máy đo)" else "Máy đo không có ngày",
+            text = "Chỉ số sẽ được điền vào ô đang nhập; ngày/giờ giữ nguyên theo bản ghi.",
             fontSize = 12.sp,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
         Row(

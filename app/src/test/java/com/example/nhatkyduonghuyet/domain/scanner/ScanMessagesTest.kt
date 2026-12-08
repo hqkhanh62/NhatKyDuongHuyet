@@ -25,4 +25,10 @@ class ScanMessagesTest {
             assertTrue(ScanMessages.rejectionMessage(it, "1.0").isNotBlank())
         }
     }
+
+    @Test
+    fun `glucose only mode never asks for date or time`() {
+        val fields = MeterDisplayFields(glucose = com.example.nhatkyduonghuyet.ml.GlucoseReading(5.9f, 1f, true, true, true))
+        assertNull(ScanMessages.hintFor(fields, glucoseOnly = true))
+    }
 }

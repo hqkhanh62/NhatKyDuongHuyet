@@ -87,6 +87,8 @@ fun GlucoseCameraPreview(
     onCameraReady: (CameraControl) -> Unit = {},
     onError: (Exception) -> Unit = {},
     onOcrFields: (MeterDisplayFields) -> Unit = {},
+    /** Chỉ đọc chỉ số đường huyết: bỏ qua đọc ngày/giờ trên màn hình máy đo. */
+    glucoseOnly: Boolean = false,
     overlay: @Composable BoxScope.(ScanFrameSpec) -> Unit = { spec -> ScanGuideFrame(spec) },
     onResult: (ScannedGlucoseResult) -> Unit
 ) {
@@ -108,6 +110,8 @@ fun GlucoseCameraPreview(
     // callbacks (stale `review`, `liveFields`, ViewModel lambdas...).
     val enabledRef = remember { AtomicBoolean(enabled) }
     enabledRef.set(enabled)
+    val glucoseOnlyRef = remember { AtomicBoolean(glucoseOnly) }
+    glucoseOnlyRef.set(glucoseOnly)
     val torchRef = remember { AtomicBoolean(torchEnabled) }
     torchRef.set(torchEnabled)
     val currentOnResult = rememberUpdatedState(onResult)
@@ -178,6 +182,7 @@ fun GlucoseCameraPreview(
                             imageProxy = imageProxy,
                             scanner = scanner,
                             enabledRef = enabledRef,
+                            glucoseOnlyRef = glucoseOnlyRef,
                             stopped = stopped,
                             lastFrameDoneAt = lastFrameDoneAt,
                             geometryRef = geometryRef,
@@ -267,6 +272,7 @@ private fun analyzeFrame(
     imageProxy: ImageProxy,
     scanner: GlucoseScanner,
     enabledRef: AtomicBoolean,
+    glucoseOnlyRef: AtomicBoolean,
     stopped: AtomicBoolean,
     lastFrameDoneAt: AtomicLong,
     geometryRef: AtomicReference<ScanGeometry?>,
@@ -319,6 +325,7 @@ private fun analyzeFrame(
             fullBitmap = frame,
             rotationDegrees = rotation,
             roi = roi,
+            glucoseOnly = glucoseOnlyRef.get(),
             onResult = { result ->
                 if (result != null) {
                     mainHandler.post { if (!stopped.get()) onResult(result) }

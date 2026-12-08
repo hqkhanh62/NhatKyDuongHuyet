@@ -86,6 +86,7 @@ class GlucoseScanner @Inject constructor() {
         fullBitmap: Bitmap,
         rotationDegrees: Int,
         roi: NormalizedRect = ImageUtils.DISPLAY_ROI,
+        glucoseOnly: Boolean = false,
         onResult: (ScannedGlucoseResult?) -> Unit,
         onError: (Exception) -> Unit,
         onOcrFields: (MeterDisplayFields) -> Unit = {}
@@ -116,7 +117,7 @@ class GlucoseScanner @Inject constructor() {
             // cỡ nhỏ rất kém (12-05 thành 05/02, giờ không ra).
             // Dùng ảnh gốc chưa tăng tương phản: tăng tương phản làm hai thanh gần nhau
             // dính lại ở chữ nhỏ (6 thành 8).
-            val statusRow = try {
+            val statusRow = if (glucoseOnly) null else try {
                 val plain = ImageUtils.cropNormalized(rotatedBmp, roi.expand(OCR_ROI_PADDING_X, OCR_ROI_PADDING_Y))
                 try {
                     pixelReader.processStatusRow(plain)
@@ -157,12 +158,16 @@ class GlucoseScanner @Inject constructor() {
             } else {
                 var resolved = applyStatusRow(fields ?: MeterDisplayFields(), statusRow)
                 // 4. Lượt quét chữ nhỏ toàn chiều cao (mm-dd / hh:mm), có throttle.
-                if (shouldRunSweep(resolved)) {
+                if (!glucoseOnly && shouldRunSweep(resolved)) {
                     resolved = applyStatusRow(runSmallTextSweep(rotatedBmp, roi, resolved), statusRow)
                 }
                 resolved = resolved.copy(
                     diagnostic = statusRow?.let { "sr=${it.raw}" }
                 )
+                if (glucoseOnly) {
+                    // Chế độ chỉ đọc chỉ số: bỏ ngày/giờ, coi như đã quét xong dòng trên.
+                    resolved = resolved.copy(time = null, date = null, smallTextScanned = true)
+                }
                 Result.success(resolved to pixelResult)
             }
         } catch (t: Throwable) {

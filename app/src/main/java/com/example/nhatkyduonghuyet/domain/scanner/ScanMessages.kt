@@ -16,14 +16,14 @@ object ScanMessages {
         "Chưa đọc được. Giữ máy đo cách 15-20cm, tránh lóa, hoặc bật đèn flash rồi thử lại."
 
     /** Gợi ý theo kết quả OCR của frame gần nhất; null = không cần gợi ý. */
-    fun hintFor(fields: MeterDisplayFields): String? =
+    fun hintFor(fields: MeterDisplayFields, glucoseOnly: Boolean = false): String? =
         fields.errorCode?.let { code -> "Máy đo đang báo lỗi $code" }
             ?: when {
                 fields.glucose == null ->
                     "Chưa thấy chỉ số - lồng cả màn hình máy đo vào khung, giữ yên" +
                         (fields.diagnostic?.let { "\n[$it]" } ?: "")
 
-                fields.time == null && fields.date == null ->
+                !glucoseOnly && fields.time == null && fields.date == null ->
                     if (fields.smallTextScanned) {
                         "Máy đo không hiển thị giờ/ngày - sẽ dùng giờ điện thoại"
                     } else {
