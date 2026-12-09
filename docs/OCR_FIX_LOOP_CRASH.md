@@ -107,3 +107,7 @@ Quy tắc cho code sau này: không bao giờ viết `[:` trong regex; test ch�
 - Bấm icon máy ảnh ở ô đường huyết trong DayDetail: màn hình AI OCR chỉ nhận dạng chỉ số và điền vào ô tương ứng; bỏ qua nhận dạng ngày/giờ.
 - `GlucoseScanner.processHybrid(glucoseOnly = true)`: không đọc dòng ngày/giờ bằng điểm ảnh, không chạy lượt quét chữ nhỏ, xoá time/date khỏi kết quả. `GlucoseCameraPreview(glucoseOnly)` truyền cờ xuống; Dashboard giữ nguyên (đọc cả ngày/giờ).
 - `CameraScannerDialog`: bỏ chip giờ/ngày và hint "đang quét dòng trên cùng"; banner chỉ hiện chỉ số. `SessionEntryCard`: chỉ ghi chỉ số vào ô; giờ bản ghi giữ nguyên (chưa có thì dùng giờ điện thoại); ghi chú không còn nhắc giờ.
+
+## Patch 11 – Nút của dialog AI OCR (DayDetail) không đè thanh điều hướng
+- Dialog toàn màn hình không nhận insets nên `navigationBarsPadding()` bằng 0: "ĐIỀN VÀO Ô / QUÉT LẠI" nằm dưới nút Quay lại/Home/Gần đây.
+- `DialogProperties(decorFitsSystemWindows = false)` để nhận insets; vùng an toàn = max(insets, kích thước chuẩn của hệ thống `navigation_bar_height` / `navigation_bar_gesture_height` / `status_bar_height`).

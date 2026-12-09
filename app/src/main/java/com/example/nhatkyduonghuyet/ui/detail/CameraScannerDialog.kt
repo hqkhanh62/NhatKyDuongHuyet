@@ -13,8 +13,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -127,13 +129,25 @@ fun CameraScannerDialog(
         )
     }
 
+    // Vùng an toàn: lấy kích thước thanh hệ thống từ insets; nếu dialog không nhận được
+    // insets (một số máy Samsung trả 0) thì dùng kích thước chuẩn của hệ thống để các nút
+    // của app không bị đè lên thanh điều hướng (Quay lại / Home / Gần đây).
+    val systemBarFallback = remember(context) { systemBarSizesDp(context) }
+    val safeTop = maxOf(WindowInsets.statusBars.asPaddingValues().calculateTopPadding(), systemBarFallback.first)
+    val safeBottom = maxOf(
+        WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+        systemBarFallback.second
+    )
+
     // AlertDialog giới hạn phần text vào một khung ngắn. Điều đó làm ROI ở
     // DayDetail nhỏ hơn Dashboard và thanh quét chỉ chạy trong khung đó. Dialog
     // toàn màn hình giữ cùng viewport với ScannerScreen, nên hình học camera và
     // OCR được dùng hoàn toàn giống Dashboard.
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        // decorFitsSystemWindows = false: dialog toàn màn hình vẽ dưới thanh hệ thống và nhận
+        // đúng kích thước thanh trạng thái/điều hướng (mặc định bị nuốt về 0).
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
@@ -219,7 +233,7 @@ fun CameraScannerDialog(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .statusBarsPadding()
+                            .padding(top = safeTop)
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -249,7 +263,7 @@ fun CameraScannerDialog(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .navigationBarsPadding()
+                            .padding(bottom = safeBottom)
                             .padding(12.dp),
                         color = Color.Black.copy(alpha = 0.72f),
                         contentColor = Color.White,
@@ -359,3 +373,18 @@ private fun ScanQuickReviewBanner(
 }
 
 private const val SCAN_FEEDBACK_TIMEOUT_MS = 8_000L
+
+/** (chiều cao thanh trạng thái, chiều cao thanh điều hướng) theo dp, từ tài nguyên hệ thống. */
+private fun systemBarSizesDp(context: android.content.Context): Pair<androidx.compose.ui.unit.Dp, androidx.compose.ui.unit.Dp> {
+    val res = context.resources
+    fun dimenDp(name: String): androidx.compose.ui.unit.Dp {
+        val id = res.getIdentifier(name, "dimen", "android")
+        return if (id > 0) (res.getDimensionPixelSize(id) / res.displayMetrics.density).dp else 0.dp
+    }
+    // Điều hướng cử chỉ (navigation_mode == 2) dùng thanh mảnh hơn nhiều so với 3 nút.
+    val gestureNav = runCatching {
+        android.provider.Settings.Secure.getInt(context.contentResolver, "navigation_mode", 0) == 2
+    }.getOrDefault(false)
+    val navName = if (gestureNav) "navigation_bar_gesture_height" else "navigation_bar_height"
+    return dimenDp("status_bar_height") to dimenDp(navName)
+}
