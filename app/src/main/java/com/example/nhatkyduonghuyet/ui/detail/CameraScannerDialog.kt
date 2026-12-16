@@ -375,7 +375,7 @@ private fun ScanQuickReviewBanner(
 private const val SCAN_FEEDBACK_TIMEOUT_MS = 8_000L
 
 /** (chiều cao thanh trạng thái, chiều cao thanh điều hướng) theo dp, từ tài nguyên hệ thống. */
-private fun systemBarSizesDp(context: android.content.Context): Pair<androidx.compose.ui.unit.Dp, androidx.compose.ui.unit.Dp> {
+internal fun systemBarSizesDp(context: android.content.Context): Pair<androidx.compose.ui.unit.Dp, androidx.compose.ui.unit.Dp> {
     val res = context.resources
     fun dimenDp(name: String): androidx.compose.ui.unit.Dp {
         val id = res.getIdentifier(name, "dimen", "android")

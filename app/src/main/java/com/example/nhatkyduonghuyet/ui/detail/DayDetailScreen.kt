@@ -36,6 +36,7 @@ fun DayDetailScreen(
         viewModel.selectDate(selectedDate)
     }
 
+    val vitalsScanner = androidx.hilt.navigation.compose.hiltViewModel<com.example.nhatkyduonghuyet.ui.scanner.VitalsScannerHolder>().scanner
     val entries by viewModel.entriesForSelectedDate.collectAsState()
     val sessions = listOf("Sáng", "Trưa", "Chiều", "Tối")
 
@@ -75,6 +76,7 @@ fun DayDetailScreen(
                     sessionName = sessionName,
                     logEntryState = logEntryState,
                     scanner = scanner,
+                    vitalsScanner = vitalsScanner,
                     onSave = { logEntry ->
                         viewModel.upsertLogEntry(logEntry)
                     }

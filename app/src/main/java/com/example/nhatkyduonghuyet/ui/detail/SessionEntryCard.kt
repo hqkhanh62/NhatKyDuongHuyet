@@ -30,7 +30,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.nhatkyduonghuyet.data.local.entity.LogEntry
 import com.example.nhatkyduonghuyet.domain.scanner.AutoImportPipeline
+import com.example.nhatkyduonghuyet.domain.vitals.VitalField
+import com.example.nhatkyduonghuyet.domain.vitals.VitalsImportPipeline
+import com.example.nhatkyduonghuyet.domain.vitals.VitalsPolicy
+import com.example.nhatkyduonghuyet.domain.vitals.VitalsReading
+import com.example.nhatkyduonghuyet.domain.vitals.VitalsSpeechParser
 import com.example.nhatkyduonghuyet.ml.GlucoseScanner
+import com.example.nhatkyduonghuyet.ml.VitalsScanner
 import com.example.nhatkyduonghuyet.ml.ScannedGlucoseResult
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -42,6 +48,7 @@ fun SessionEntryCard(
     sessionName: String,
     logEntryState: MutableState<LogEntry>,
     scanner: GlucoseScanner,
+    vitalsScanner: VitalsScanner,
     onSave: (LogEntry) -> Unit
 ) {
     var logEntry by logEntryState
@@ -53,6 +60,56 @@ fun SessionEntryCard(
     }
     var bgAfterText by remember(logEntry.id, logEntry.session) {
         mutableStateOf(logEntry.bgAfter?.toString() ?: "")
+    }
+
+    var sysText by remember(logEntry.id, logEntry.session) { mutableStateOf(logEntry.bpSys?.toString() ?: "") }
+    var diaText by remember(logEntry.id, logEntry.session) { mutableStateOf(logEntry.bpDia?.toString() ?: "") }
+    var pulseText by remember(logEntry.id, logEntry.session) { mutableStateOf(logEntry.heartRate?.toString() ?: "") }
+    var showVitalsCamera by remember { mutableStateOf(false) }
+
+    /** Gõ bàn phím: chỉ giữ chữ số; chỉ ghi vào bản ghi khi nằm trong ngưỡng hợp lệ (Int). */
+    fun typeVital(field: VitalField, raw: String) {
+        val clean = VitalsPolicy.sanitizeTyped(raw)
+        val value = VitalsPolicy.parseTyped(clean)?.takeIf { VitalsPolicy.isValid(field, it) }
+        when (field) {
+            VitalField.SYS -> { sysText = clean; logEntry = logEntry.copy(bpSys = value) }
+            VitalField.DIA -> { diaText = clean; logEntry = logEntry.copy(bpDia = value) }
+            VitalField.PULSE -> { pulseText = clean; logEntry = logEntry.copy(heartRate = value) }
+        }
+    }
+
+    /** Điền từ camera/giọng nói; có thiếu nhịp tim thì giữ nhịp tim đang có. */
+    fun applyVitals(reading: VitalsReading, note: String?) {
+        var updated = logEntry.copy(
+            bpSys = reading.sys,
+            bpDia = reading.dia,
+            heartRate = reading.pulse ?: logEntry.heartRate
+        )
+        if (updated.time.isNullOrBlank()) {
+            updated = updated.copy(time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()))
+        }
+        if (note != null) updated = updated.copy(note = VitalsImportPipeline.appendNote(updated.note, note))
+        sysText = reading.sys.toString()
+        diaText = reading.dia.toString()
+        updated.heartRate?.let { pulseText = it.toString() }
+        logEntry = updated
+        onSave(updated)
+    }
+
+    fun handleVitalVoice(field: VitalField, speech: String) {
+        // Nói cả cụm ("huyết áp 124 trên 55 nhịp tim 105") thì điền một lần cả ba ô.
+        val all = VitalsSpeechParser.parseAll(speech)
+        if (all != null) {
+            applyVitals(all, null)
+            return
+        }
+        val value = VitalsSpeechParser.parseField(field, speech)
+        if (value == null || !VitalsPolicy.isValid(field, value)) {
+            statusHint = "Không nghe ra ${field.label.lowercase()} hợp lệ (${VitalsPolicy.range(field).first}-${VitalsPolicy.range(field).last})."
+            return
+        }
+        typeVital(field, value.toString())
+        onSave(logEntry)
     }
 
     fun handleVoiceResult(field: String, speech: String) {
@@ -196,6 +253,63 @@ fun SessionEntryCard(
 
             Spacer(modifier = Modifier.height(8.dp))
 
+            Text(
+                text = "Huyết áp & nhịp tim (số nguyên)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = sessionColor
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            SmartInputTextField(
+                value = sysText,
+                onValueChange = { typeVital(VitalField.SYS, it) },
+                label = "Tâm thu SYS (mmHg)",
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                onVoiceResult = { handleVitalVoice(VitalField.SYS, it) },
+                onCameraClick = { showVitalsCamera = true }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            SmartInputTextField(
+                value = diaText,
+                onValueChange = { typeVital(VitalField.DIA, it) },
+                label = "Tâm trương DIA (mmHg)",
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                onVoiceResult = { handleVitalVoice(VitalField.DIA, it) },
+                onCameraClick = { showVitalsCamera = true }
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            SmartInputTextField(
+                value = pulseText,
+                onValueChange = { typeVital(VitalField.PULSE, it) },
+                label = "Nhịp tim PUL (lần/phút)",
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                onVoiceResult = { handleVitalVoice(VitalField.PULSE, it) },
+                onCameraClick = { showVitalsCamera = true }
+            )
+            val invalid = listOf(
+                VitalField.SYS to sysText, VitalField.DIA to diaText, VitalField.PULSE to pulseText
+            ).filter { (f, t) -> t.isNotEmpty() && !VitalsPolicy.isValid(f, t.toIntOrNull()) }
+            if (invalid.isNotEmpty()) {
+                Text(
+                    text = invalid.joinToString("; ") { (f, _) ->
+                        "${f.label}: ${VitalsPolicy.range(f).first}-${VitalsPolicy.range(f).last} (chưa lưu)"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            val bs = logEntry.bpSys
+            val bd = logEntry.bpDia
+            if (bs != null && bd != null) {
+                Text(
+                    text = VitalsPolicy.categorize(bs, bd).label,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = sessionColor
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
             SmartInputTextField(
                 value = logEntry.note ?: "",
                 onValueChange = { logEntry = logEntry.copy(note = it.ifEmpty { null }) },
@@ -254,6 +368,20 @@ fun SessionEntryCard(
                     onSave(updatedEntry)
                 }
                 cameraField = null
+            }
+        )
+    }
+
+    if (showVitalsCamera) {
+        VitalsScannerDialog(
+            glucoseScanner = scanner,
+            vitalsScanner = vitalsScanner,
+            onDismiss = { showVitalsCamera = false },
+            onResult = { reading, source ->
+                val label = if (source.contains("ML_KIT") && !source.contains("PIXEL")) "ML Kit" else "đọc điểm ảnh"
+                applyVitals(reading, "AI Camera OCR (huyết áp, $label)")
+                statusHint = "Đã điền ${VitalsPolicy.format(reading.sys, reading.dia, reading.pulse)} bằng AI Camera OCR."
+                showVitalsCamera = false
             }
         )
     }

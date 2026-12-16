@@ -108,7 +108,8 @@ fun MainPagerScreen(
                         onViewDetails = { scope.launch { pagerState.animateScrollToPage(1) } },
                         onNavigateToPrediction = { scope.launch { pagerState.animateScrollToPage(4) } },
                         onNavigateToScanner = { navController.navigate(GlucoseScreen.Scanner.route) },
-                        onNavigateToMedication = { navController.navigate(GlucoseScreen.Medication.route) }
+                        onNavigateToMedication = { navController.navigate(GlucoseScreen.Medication.route) },
+                        onNavigateToVitalsScanner = { navController.navigate(GlucoseScreen.VitalsScanner.route) }
                     )
                     1 -> DateListScreen(navController = navController, viewModel = viewModel)
                     2 -> ChartScreen(navController = navController, viewModel = viewModel)

@@ -17,6 +17,7 @@ import com.example.nhatkyduonghuyet.ui.dashboard.DashboardScreenPro
 import com.example.nhatkyduonghuyet.ui.prediction.PredictionScreen
 import com.example.nhatkyduonghuyet.ui.screens.search.SearchScreen
 import com.example.nhatkyduonghuyet.ui.scanner.ScannerScreen
+import com.example.nhatkyduonghuyet.ui.scanner.VitalsScannerScreen
 import com.example.nhatkyduonghuyet.ml.GlucosePredictor
 import com.example.nhatkyduonghuyet.ml.GlucoseScanner
 import com.example.nhatkyduonghuyet.viewmodel.LogEntryViewModel
@@ -86,7 +87,11 @@ fun AppNavHost(
                 scanner = scanner
             )
         }
-        
+
+        composable(GlucoseScreen.VitalsScanner.route) {
+            VitalsScannerScreen(navController = navController, glucoseScanner = scanner)
+        }
+
         composable(GlucoseScreen.Chart.route) {
             ChartScreen(navController = navController, viewModel = viewModel)
         }

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.ui.res.stringResource
 import com.example.nhatkyduonghuyet.R
 import androidx.compose.material.icons.filled.MedicalServices
+import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -77,6 +78,7 @@ fun DashboardScreenPro(
     onNavigateToPrediction: () -> Unit,
     onNavigateToScanner: () -> Unit,
     onNavigateToMedication: () -> Unit,
+    onNavigateToVitalsScanner: () -> Unit,
     viewModel: DashboardViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -149,6 +151,7 @@ fun DashboardScreenPro(
         onNavigateToPrediction = onNavigateToPrediction,
         onNavigateToScanner = onNavigateToScanner,
         onNavigateToMedication = onNavigateToMedication,
+        onNavigateToVitalsScanner = onNavigateToVitalsScanner,
         onOpenWidgetSettings = { showWidgetSettings = true },
         onExportPdf = { viewModel.exportToPdf(context) }
     )
@@ -166,6 +169,7 @@ fun DashboardScreenProContent(
     onNavigateToPrediction: () -> Unit,
     onNavigateToScanner: () -> Unit,
     onNavigateToMedication: () -> Unit,
+    onNavigateToVitalsScanner: () -> Unit,
     onOpenWidgetSettings: () -> Unit,
     onExportPdf: () -> Unit = {}
 ) {
@@ -202,6 +206,9 @@ fun DashboardScreenProContent(
                     IconButton(onClick = onNavigateToMedication) {
                         Icon(Icons.Default.MedicalServices, stringResource(R.string.medication_title), tint = MaterialTheme.colorScheme.primary)
                     }
+                    IconButton(onClick = onNavigateToVitalsScanner) {
+                        Icon(Icons.Default.MonitorHeart, "Quét huyết áp", tint = MaterialTheme.colorScheme.primary)
+                    }
                     IconButton(onClick = onNavigateToScanner) {
                         Icon(Icons.Default.PhotoCamera, stringResource(R.string.scan), tint = MaterialTheme.colorScheme.primary)
                     }
@@ -234,6 +241,7 @@ fun DashboardScreenProContent(
                 }
             }
             item { AnimatedStatRow(state) }
+            item { VitalsSummaryCard(state.entries, onNavigateToVitalsScanner) }
             item {
                 RealtimePredictionCard(state.realtimePrediction, state.multiStepForecast)
                 state.forecastStatus?.let { ForecastStatusCard(it) }
@@ -247,6 +255,40 @@ fun DashboardScreenProContent(
                 InsightList(state.insights)
             }
             item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
+}
+
+/** Lần đo huyết áp / nhịp tim gần nhất trong nhật ký + nút quét máy B.Well bằng AI OCR. */
+@Composable
+private fun VitalsSummaryCard(entries: List<LogEntry>, onScan: () -> Unit) {
+    val latest = entries
+        .filter { it.bpSys != null && it.bpDia != null }
+        .maxWithOrNull(compareBy<LogEntry>({ it.date }, { it.time.orEmpty() }))
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Huyết áp & nhịp tim", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                if (latest?.bpSys != null && latest.bpDia != null) {
+                    Text(
+                        com.example.nhatkyduonghuyet.domain.vitals.VitalsPolicy.format(latest.bpSys, latest.bpDia, latest.heartRate),
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        com.example.nhatkyduonghuyet.domain.vitals.VitalsPolicy.categorize(latest.bpSys, latest.bpDia).label +
+                            " • ${latest.date} ${latest.session}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                } else {
+                    Text("Chưa có dữ liệu. Quét máy đo B.Well hoặc nhập ở chi tiết ngày.", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            Button(onClick = onScan) { Text("QUÉT") }
         }
     }
 }
@@ -422,6 +464,7 @@ fun DashboardProPreview() {
             onNavigateToPrediction = {},
             onNavigateToScanner = {},
             onNavigateToMedication = {},
+            onNavigateToVitalsScanner = {},
             onOpenWidgetSettings = {}
         )
     }

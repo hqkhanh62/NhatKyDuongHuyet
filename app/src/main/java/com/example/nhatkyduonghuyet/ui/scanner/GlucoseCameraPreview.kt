@@ -32,6 +32,8 @@ import com.example.nhatkyduonghuyet.ml.GlucoseScanner
 import com.example.nhatkyduonghuyet.ml.MeterDisplayFields
 import com.example.nhatkyduonghuyet.ml.SCAN_FRAME_ASPECT_RATIO
 import com.example.nhatkyduonghuyet.ml.ScannedGlucoseResult
+import com.example.nhatkyduonghuyet.ml.ScannedVitalsResult
+import com.example.nhatkyduonghuyet.ml.VitalsScanner
 import com.example.nhatkyduonghuyet.ml.scanRoiForViewport
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -89,6 +91,11 @@ fun GlucoseCameraPreview(
     onOcrFields: (MeterDisplayFields) -> Unit = {},
     /** Chỉ đọc chỉ số đường huyết: bỏ qua đọc ngày/giờ trên màn hình máy đo. */
     glucoseOnly: Boolean = false,
+    /** Khác null: quét máy đo HUYẾT ÁP (3 hàng số nguyên) thay vì đường huyết. */
+    vitalsScanner: VitalsScanner? = null,
+    onVitalsResult: (ScannedVitalsResult) -> Unit = {},
+    /** Tỉ lệ rộng/cao của khung xanh; màn hình huyết áp cao hơn rộng nên cần khung đứng. */
+    frameAspectRatio: Float = SCAN_FRAME_ASPECT_RATIO,
     overlay: @Composable BoxScope.(ScanFrameSpec) -> Unit = { spec -> ScanGuideFrame(spec) },
     onResult: (ScannedGlucoseResult) -> Unit
 ) {
@@ -115,6 +122,7 @@ fun GlucoseCameraPreview(
     val torchRef = remember { AtomicBoolean(torchEnabled) }
     torchRef.set(torchEnabled)
     val currentOnResult = rememberUpdatedState(onResult)
+    val currentOnVitals = rememberUpdatedState(onVitalsResult)
     val currentOnOcrFields = rememberUpdatedState(onOcrFields)
     val currentOnError = rememberUpdatedState(onError)
     val currentOnCameraReady = rememberUpdatedState(onCameraReady)
@@ -142,8 +150,8 @@ fun GlucoseCameraPreview(
         val viewHeightPx = with(density) { maxHeight.toPx() }
 
         // Guide frame: same shape everywhere, ~82% of the shortest usable side.
-        val frameWidthPx = minOf(viewWidthPx * 0.86f, viewHeightPx * 0.86f * SCAN_FRAME_ASPECT_RATIO)
-        val frameHeightPx = frameWidthPx / SCAN_FRAME_ASPECT_RATIO
+        val frameWidthPx = minOf(viewWidthPx * 0.86f, viewHeightPx * 0.86f * frameAspectRatio)
+        val frameHeightPx = frameWidthPx / frameAspectRatio
         val frameWidthDp = with(density) { frameWidthPx.toDp() }
         val frameHeightDp = with(density) { frameHeightPx.toDp() }
         geometryRef.set(ScanGeometry(viewWidthPx, viewHeightPx, frameWidthPx, frameHeightPx))
@@ -181,6 +189,7 @@ fun GlucoseCameraPreview(
                         analyzeFrame(
                             imageProxy = imageProxy,
                             scanner = scanner,
+                            vitalsScanner = vitalsScanner,
                             enabledRef = enabledRef,
                             glucoseOnlyRef = glucoseOnlyRef,
                             stopped = stopped,
@@ -191,7 +200,8 @@ fun GlucoseCameraPreview(
                             cameraControlRef = cameraControlRef,
                             mainHandler = mainHandler,
                             onOcrFields = { fields -> currentOnOcrFields.value(fields) },
-                            onResult = { result -> currentOnResult.value(result) }
+                            onResult = { result -> currentOnResult.value(result) },
+                            onVitalsResult = { result -> currentOnVitals.value(result) }
                         )
                     }
 
@@ -271,6 +281,7 @@ fun GlucoseCameraPreview(
 private fun analyzeFrame(
     imageProxy: ImageProxy,
     scanner: GlucoseScanner,
+    vitalsScanner: VitalsScanner?,
     enabledRef: AtomicBoolean,
     glucoseOnlyRef: AtomicBoolean,
     stopped: AtomicBoolean,
@@ -281,7 +292,8 @@ private fun analyzeFrame(
     cameraControlRef: AtomicReference<CameraControl?>,
     mainHandler: Handler,
     onOcrFields: (MeterDisplayFields) -> Unit,
-    onResult: (ScannedGlucoseResult) -> Unit
+    onResult: (ScannedGlucoseResult) -> Unit,
+    onVitalsResult: (ScannedVitalsResult) -> Unit
 ) {
     var bitmap: Bitmap? = null
     var analysed = false
@@ -320,6 +332,23 @@ private fun analyzeFrame(
             frameWidth = geometry.frameWidthPx,
             frameHeight = geometry.frameHeightPx
         )
+
+        if (vitalsScanner != null) {
+            vitalsScanner.process(
+                fullBitmap = frame,
+                rotationDegrees = rotation,
+                roi = roi,
+                onResult = { result ->
+                    if (result != null) {
+                        mainHandler.post { if (!stopped.get()) onVitalsResult(result) }
+                    }
+                },
+                onError = { error ->
+                    Log.w(SCAN_TAG, "Vitals frame skipped: ${error.message}")
+                }
+            )
+            return
+        }
 
         scanner.processHybrid(
             fullBitmap = frame,

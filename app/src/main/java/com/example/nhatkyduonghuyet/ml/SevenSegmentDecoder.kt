@@ -1,5 +1,8 @@
 package com.example.nhatkyduonghuyet.ml
 
+import com.example.nhatkyduonghuyet.domain.vitals.VitalField
+import com.example.nhatkyduonghuyet.domain.vitals.VitalsPolicy
+
 /**
  * Reads a seven-segment glucose value directly from display pixels.
  *
@@ -112,6 +115,14 @@ object SevenSegmentDecoder {
          * as tall as the crop would otherwise set the "digit height" for the glyph
          * filter and make the real digits look like noise.
          */
+        /**
+         * Đường khung mảnh. Khi chọn "mỏ neo" hàng (maxAspect = 7) loại mạnh tay để mảnh khung
+         * không thành hàng giả; trong một hàng đã biết (maxAspect = 10) phải khoan dung hơn vì
+         * chữ "1" đứng thẳng mảnh có thể tới ~8:1.
+         */
+        fun isLineLike(maxAspect: Float = 7f): Boolean =
+            maxOf(width, height).toFloat() / maxOf(1, minOf(width, height)) > maxAspect
+
         fun touchesBorder(cropW: Int, cropH: Int): Boolean =
             minX <= 1 || minY <= 1 || maxX >= cropW - 2 || maxY >= cropH - 2
 
@@ -558,6 +569,351 @@ object SevenSegmentDecoder {
         return StatusRow(month, day, hour, minute, meridiem, confidence, raw)
     }
 
+    // ---------------------------------------------------------------------
+    // Máy đo huyết áp: ba hàng SYS / DIA / PUL (số nguyên)
+    // ---------------------------------------------------------------------
+
+    /** Huyết áp tâm thu / tâm trương / nhịp tim đọc từ điểm ảnh. Trường nào không chắc thì null. */
+    data class VitalsDecoding(
+        val sys: Int?,
+        val dia: Int?,
+        val pulse: Int?,
+        val confidence: Float,
+        val raw: String
+    ) {
+        val isComplete: Boolean get() = sys != null && dia != null && pulse != null
+    }
+
+    /** Chênh lệch sáng-tối tối thiểu để coi là có nét chữ (nét nhạt vẫn còn ~40 mức). */
+    private const val VITALS_MIN_CONTRAST = 18
+    private const val VITALS_REL_CONTRAST = 0.17f
+    /** Ngưỡng nằm ở ~58% từ điểm tối nhất tới nền sáng nhất (nét nhạt thường rỗng ruột nếu thấp hơn). */
+    private const val VITALS_INK_LEVEL = 0.58f
+    private const val VITALS_MIN_CONFIDENCE = 0.76f
+
+    /**
+     * Đọc ba hàng chữ số của máy đo huyết áp (B.Well, Omron...): hàng trên cùng là
+     * SYS, kế đến DIA, hàng nhỏ dưới cùng là PUL.
+     *
+     * Khác với đường huyết (một hàng, có dấu thập phân), ở đây cần tách *hàng* trước:
+     * mỗi hàng có cỡ chữ riêng nên không dùng chung một "chiều cao chữ số". Nền được
+     * ước lượng bằng bộ lọc max (không phải trung bình) để chữ số nhạt phía bên phải,
+     * nơi nền sáng hơn, vẫn được coi là mực.
+     */
+    fun decodeVitals(pixels: IntArray, width: Int, height: Int): VitalsDecoding? =
+        decodeVitalsWithPolarity(pixels, width, height, darkBackground = false)
+            ?: decodeVitalsWithPolarity(pixels, width, height, darkBackground = true)
+
+    private fun decodeVitalsWithPolarity(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        darkBackground: Boolean
+    ): VitalsDecoding? {
+        if (width < 64 || height < 64 || pixels.size < width * height) return null
+        val total = width * height
+        val minDim = minOf(width, height)
+        val rawLums = IntArray(total)
+        for (i in 0 until total) {
+            val p = pixels[i]
+            rawLums[i] = (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+        }
+        val lums = boxBlur(rawLums, width, height, (minDim / 200).coerceIn(1, 2))
+        val hist = IntArray(256)
+        for (i in 0 until total) hist[lums[i].coerceIn(0, 255)]++
+        val threshold = otsu(hist, total)
+        if (threshold < OTSU_MIN || threshold > OTSU_MAX) return null
+
+        // Ngưỡng cục bộ kiểu Bernsen: giữa nền sáng nhất và điểm tối nhất quanh điểm ảnh. Nhờ vậy
+        // chữ số đậm lẫn chữ số bị nhạt do góc nhìn LCD đều có đường biên đúng, không bị "phình"
+        // như khi dùng một tỉ lệ cố định so với nền (làm các chữ số nghiêng dính vào nhau).
+        val inkThreshold: IntArray?
+        if (darkBackground) {
+            inkThreshold = null
+        } else {
+            // Cửa sổ vừa bằng bề dày nét: rộng hơn thì vệt chuyển sáng-tối do góc nhìn LCD bị coi
+            // là mực; hẹp hơn thì ruột nét dày bị coi là nền (lỗ rỗng này được lấp ở bước sau).
+            val rBig = (minDim / 45).coerceIn(5, 18)
+            val rSmall = rBig
+            val bgMax = maxFilter(lums, width, height, rBig)
+            val localMin = maxFilter(IntArray(total) { 255 - lums[it] }, width, height, rSmall)
+            inkThreshold = IntArray(total) { i ->
+                val hi = bgMax[i]
+                val lo = 255 - localMin[i]
+                // Vùng phẳng (không có nét): đặt ngưỡng thấp hơn mọi giá trị để không ra mực.
+                if (hi - lo < maxOf(VITALS_MIN_CONTRAST, (VITALS_REL_CONTRAST * hi).toInt())) -1
+                else lo + ((hi - lo) * VITALS_INK_LEVEL).toInt()
+            }
+        }
+        val binary = IntArray(total)
+        val gray = IntArray(total)
+        for (i in 0 until total) {
+            val v = lums[i]
+            if (inkThreshold == null) {
+                binary[i] = if (v > threshold) 1 else 0
+                gray[i] = if (v >= threshold - GRAY_ZONE && v <= threshold) 1 else 0
+            } else {
+                val t = inkThreshold[i]
+                binary[i] = if (v <= t) 1 else 0
+                gray[i] = if (v > t && v <= t + GRAY_ZONE) 1 else 0
+            }
+        }
+        val smooth = (minDim / 200).coerceIn(1, 2)
+        val despeckled = dilate(erode(binary, width, height, smooth), width, height, smooth)
+        // Khung đen của LCD / bóng viền chỉ cách chữ số vài điểm ảnh và dính vào chúng sau khi
+        // nhị phân hoá. Xoá riêng các dải khung (cột/hàng có vệt mực liên tục dài), rồi lọc hạt
+        // lần nữa để sót lại ở mép không nối chữ số với nhau.
+        if (clearFrameBands(despeckled, width, height)) {
+            val cleaned = dilate(erode(despeckled, width, height, smooth), width, height, smooth)
+            System.arraycopy(cleaned, 0, despeckled, 0, total)
+        }
+        // Giai đoạn 1: tìm các dải hàng. Closing mạnh nối cả chữ số thành khối, đủ để biết hàng
+        // nằm ở đâu (không cần phân biệt từng chữ số).
+        val coarse = closing(despeckled, width, height, (minDim / 120).coerceIn(2, 6))
+        val coarseMinArea = maxOf(12, (0.00005f * total).toInt())
+        val coarseComponents = connectedComponents(coarse, width, height).filter {
+            it.area >= coarseMinArea && it.width >= 3 && it.height >= 0.03f * height &&
+                it.height <= 0.60f * height && it.width <= 0.80f * width &&
+                !it.isLineLike() &&
+                !it.isBorderStrip(width, height) && !it.isBezelBlock(width, height)
+        }
+        if (coarseComponents.size < 2) return null
+
+        // Mỏ neo = thành phần cao nhất; nhận mọi thành phần có tâm nằm trong dải dọc của nó.
+        // (Chỉ dùng chồng lấn khoảng dọc thì khối nhiễu ở mép trái LCD nối hai hàng làm một.)
+        val pool = coarseComponents.sortedByDescending { it.height }.toMutableList()
+        val bands = mutableListOf<IntArray>() // [top, bottom]
+        while (pool.isNotEmpty()) {
+            val anchor = pool.first()
+            val slack = 0.10f * anchor.height
+            val members = pool.filter {
+                it.centerY >= anchor.minY - slack && it.centerY <= anchor.maxY + slack &&
+                    it.height <= 1.15f * anchor.height
+            }
+            pool.removeAll(members.toSet())
+            // Dải một hàng chữ số rộng hơn cao một chút (>= 2 chữ số); khối đơn lẻ hẹp là nhiễu.
+            if (anchor.height >= 0.04f * height && members.sumOf { it.width } >= 0.8f * anchor.height) {
+                bands.add(intArrayOf(maxOf(0, anchor.minY - 1), minOf(height - 1, anchor.maxY + 1)))
+            }
+        }
+        bands.sortBy { it[0] }
+        if (bands.size < 2 || bands.size > 3) return null
+
+        // Giai đoạn 2: đọc từng hàng với closing theo cỡ chữ của CHÍNH hàng đó. Hàng nhịp tim
+        // nhỏ (khe giữa các thanh chỉ vài điểm ảnh) sẽ dính thành khối nếu dùng cùng bán kính
+        // với hàng huyết áp.
+        class VRow(val glyphs: List<Glyph>, val digitH: Int, val binary: IntArray, val gray: IntArray)
+        fun readBand(top: Int, bottom: Int): VRow? {
+            val bandH = bottom - top + 1
+            val sub = IntArray(width * bandH)
+            val subGray = IntArray(width * bandH)
+            System.arraycopy(despeckled, top * width, sub, 0, sub.size)
+            System.arraycopy(gray, top * width, subGray, 0, subGray.size)
+            val fine = closing(sub, width, bandH, (bandH / 55).coerceIn(2, 5))
+            fillThinHoles(fine, width, bandH, (0.14f * bandH).toInt().coerceAtLeast(2))
+            val parts = connectedComponents(fine, width, bandH).filter {
+                it.area >= 12 && it.width >= 3 && it.height >= 0.12f * bandH &&
+                    !it.isLineLike(10f) && !it.isBorderStrip(width, bandH)
+            }
+            if (parts.isEmpty()) return null
+            val glyphs = mutableListOf<Glyph>()
+            for (c in parts.sortedBy { it.minX }) {
+                var placed = false
+                for (g in glyphs) {
+                    val overlap = minOf(g.maxX, c.maxX) - maxOf(g.minX, c.minX) + 1
+                    val minWidth = minOf(g.width, c.width)
+                    val vGap = maxOf(g.minY - c.maxY, c.minY - g.maxY)
+                    if (minWidth > 0 && overlap >= 0.35f * minWidth && vGap <= 0.3f * minOf(g.height, c.height)) {
+                        g.add(c)
+                        placed = true
+                        break
+                    }
+                }
+                if (!placed) glyphs.add(Glyph(c))
+            }
+            val rowH = glyphs.maxOf { it.height }
+            val tall = glyphs.flatMap { splitFusedGlyph(it, fine, width, rowH) }
+                .filter { it.height >= 0.6f * rowH }.sortedBy { it.minX }
+            // Các chữ số của một số đứng sát nhau; biểu tượng (pin/bộ nhớ) ở mép LCD cao cỡ
+            // chữ số nhưng nằm cách xa. Tách thành cụm theo khe > 0.5 chiều cao rồi lấy cụm đông
+            // nhất (hoà thì lấy cụm bên phải: các máy này căn phải).
+            val clusters = mutableListOf(mutableListOf(tall.first()))
+            for (i in 1 until tall.size) {
+                if (tall[i].minX - tall[i - 1].maxX > 0.5f * rowH) clusters.add(mutableListOf(tall[i]))
+                else clusters.last().add(tall[i])
+            }
+            val digits = clusters.maxWithOrNull(compareBy({ it.size }, { it.last().maxX })) ?: return null
+            if (digits.size !in 2..3) return null
+            return VRow(digits, rowH, fine, subGray)
+        }
+        val rows = bands.map { readBand(it[0], it[1]) }
+
+        // Hàng nào là SYS/DIA/PUL: hàng nhịp tim luôn nhỏ hơn rõ rệt hai hàng huyết áp.
+        val sysRow: VRow?
+        val diaRow: VRow?
+        val pulseRow: VRow?
+        if (rows.size == 3) {
+            sysRow = rows[0]; diaRow = rows[1]; pulseRow = rows[2]
+            if (sysRow == null || diaRow == null) return null
+            if (pulseRow != null && pulseRow.digitH > 0.85f * minOf(sysRow.digitH, diaRow.digitH)) return null
+        } else {
+            val a = rows[0]; val b = rows[1]
+            // Chỉ hai hàng: chấp nhận khi cùng cỡ (SYS + DIA, không thấy PUL).
+            if (a == null || b == null) return null
+            if (kotlin.math.abs(a.digitH - b.digitH) > 0.2f * maxOf(a.digitH, b.digitH)) return null
+            sysRow = a; diaRow = b; pulseRow = null
+        }
+
+        class RowValue(val value: Int, val confidence: Float, val text: String)
+        fun read(row: VRow?): RowValue? {
+            if (row == null) return null
+            val readings = row.glyphs.map { classifyGlyph(row.binary, row.gray, width, it) ?: return null }
+            val text = readings.joinToString("") { it.digit.toString() }
+            return RowValue(text.toInt(), readings.map { it.confidence }.average().toFloat(), text)
+        }
+        val sys = read(sysRow)?.takeIf { it.value in VitalsPolicy.range(VitalField.SYS) } ?: return null
+        val dia = read(diaRow)?.takeIf { it.value in VitalsPolicy.range(VitalField.DIA) } ?: return null
+        if (sys.value <= dia.value) return null
+        val pulse = read(pulseRow)?.takeIf { it.value in VitalsPolicy.range(VitalField.PULSE) }
+
+        val used = listOfNotNull(sys, dia, pulse)
+        val confidence = used.map { it.confidence }.average().toFloat()
+        if (confidence < VITALS_MIN_CONFIDENCE) return null
+        return VitalsDecoding(
+            sys = sys.value,
+            dia = dia.value,
+            pulse = pulse?.value,
+            confidence = confidence,
+            raw = "${sys.text}/${dia.text}" + (pulse?.let { " ${it.text}" } ?: "")
+        )
+    }
+
+    /**
+     * Tìm khung LCD: cột có vệt mực dọc liên tục >= 55% chiều cao (hoặc hàng ngang >= 55%
+     * chiều rộng) là một cạnh khung. Chữ số không bao giờ liền một mạch dài như vậy vì các
+     * hàng cách nhau. Xoá mọi điểm ảnh nằm ngoài đường khung trong cùng (trái/phải/trên/dưới).
+     * @return true nếu đã xoá gì đó.
+     */
+    private fun clearFrameBands(binary: IntArray, w: Int, h: Int): Boolean {
+        fun longestRun(count: Int, at: (Int) -> Int): Int {
+            val maxGap = (0.04f * count).toInt().coerceAtLeast(1)
+            var best = 0
+            var run = 0
+            var gap = 0
+            for (i in 0 until count) {
+                if (at(i) == 1) { run += gap + 1; gap = 0; if (run > best) best = run }
+                else if (run > 0 && gap < maxGap) gap++ else { run = 0; gap = 0 }
+            }
+            return best
+        }
+        val colFrame = BooleanArray(w) { x -> longestRun(h) { y -> binary[y * w + x] } >= 0.55f * h }
+        val rowFrame = BooleanArray(h) { y -> longestRun(w) { x -> binary[y * w + x] } >= 0.55f * w }
+        val left = (0..(0.35f * w).toInt()).lastOrNull { colFrame[it] } ?: -1
+        val right = ((0.65f * w).toInt() until w).firstOrNull { colFrame[it] } ?: w
+        val top = (0..(0.30f * h).toInt()).lastOrNull { rowFrame[it] } ?: -1
+        val bottom = ((0.70f * h).toInt() until h).firstOrNull { rowFrame[it] } ?: h
+        if (left < 0 && right >= w && top < 0 && bottom >= h) return false
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                if (x <= left || x >= right || y <= top || y >= bottom) binary[y * w + x] = 0
+            }
+        }
+        return true
+    }
+
+    /**
+     * Nét chữ nhạt (góc nhìn LCD) thường chỉ có viền, ruột rỗng: lấp các lỗ MỎNG nằm trong mực.
+     * Chỉ lấp lỗ có cạnh ngắn <= [maxHoleDim]: lỗ giữa của "0", "6", "8", "9" rộng hơn nhiều
+     * nên được giữ nguyên (lấp chúng sẽ biến 0 thành 8).
+     */
+    private fun fillThinHoles(binary: IntArray, w: Int, h: Int, maxHoleDim: Int) {
+        val inverted = IntArray(w * h) { 1 - binary[it] }
+        val (labels, holes) = connectedComponentsLabeled(inverted, w, h)
+        val fill = BooleanArray(holes.size + 1)
+        holes.forEachIndexed { i, c ->
+            val touchesBorder = c.minX == 0 || c.minY == 0 || c.maxX == w - 1 || c.maxY == h - 1
+            fill[i + 1] = !touchesBorder && minOf(c.width, c.height) <= maxHoleDim
+        }
+        for (i in binary.indices) if (labels[i] != 0 && fill[labels[i]]) binary[i] = 1
+    }
+
+    /**
+     * Chữ số nghiêng đứng sát nhau (đặc biệt hàng nhịp tim nhỏ, nhạt) hay dính thành một
+     * khối rộng. Một chữ số rộng tối đa ~0.85 chiều cao, nên khối rộng hơn ~1.05 lần chiều
+     * cao hàng được cắt thành n phần tại cột ít mực nhất gần điểm chia đều.
+     */
+    private fun splitFusedGlyph(g: Glyph, binary: IntArray, width: Int, rowH: Int): List<Glyph> {
+        if (g.width <= 1.05f * rowH || g.height < 0.6f * rowH) return listOf(g)
+        val n = (g.width / (0.72f * rowH) + 0.5f).toInt().coerceIn(2, 3)
+        val slice = g.width.toFloat() / n
+        val cuts = mutableListOf(g.minX)
+        for (k in 1 until n) {
+            val ideal = g.minX + (k * slice).toInt()
+            val lo = (ideal - 0.18f * slice).toInt().coerceAtLeast(cuts.last() + 2)
+            val hi = (ideal + 0.18f * slice).toInt().coerceAtMost(g.maxX - 2)
+            var bestX = ideal
+            var bestInk = Int.MAX_VALUE
+            for (x in lo..hi) {
+                var ink = 0
+                for (y in g.minY..g.maxY) ink += binary[y * width + x]
+                if (ink < bestInk) { bestInk = ink; bestX = x }
+            }
+            cuts.add(bestX)
+        }
+        cuts.add(g.maxX + 1)
+        val pieces = mutableListOf<Glyph>()
+        for (i in 0 until n) {
+            val x0 = cuts[i]
+            val x1 = cuts[i + 1] - 1
+            if (x1 - x0 < 2) continue
+            var y0 = Int.MAX_VALUE
+            var y1 = -1
+            for (y in g.minY..g.maxY) {
+                for (x in x0..x1) if (binary[y * width + x] == 1) { if (y < y0) y0 = y; if (y > y1) y1 = y; break }
+            }
+            if (y1 < y0) continue
+            pieces.add(Glyph(Component().apply { minX = x0; maxX = x1; minY = y0; maxY = y1; area = (x1 - x0 + 1) * (y1 - y0 + 1) }))
+        }
+        return pieces.ifEmpty { listOf(g) }
+    }
+
+    /** Bộ lọc max phân tách được, O(n) mỗi hàng/cột (hàng đợi đơn điệu). */
+    private fun maxFilter(src: IntArray, w: Int, h: Int, r: Int): IntArray {
+        val tmp = IntArray(w * h)
+        val dst = IntArray(w * h)
+        val dq = IntArray(maxOf(w, h) + 1)
+        for (y in 0 until h) {
+            val base = y * w
+            var head = 0
+            var tail = 0
+            var next = 0
+            for (x in 0 until w) {
+                val hi = minOf(w - 1, x + r)
+                while (next <= hi) {
+                    while (tail > head && src[base + dq[tail - 1]] <= src[base + next]) tail--
+                    dq[tail++] = next++
+                }
+                while (dq[head] < x - r) head++
+                tmp[base + x] = src[base + dq[head]]
+            }
+        }
+        for (x in 0 until w) {
+            var head = 0
+            var tail = 0
+            var next = 0
+            for (y in 0 until h) {
+                val hi = minOf(h - 1, y + r)
+                while (next <= hi) {
+                    while (tail > head && tmp[dq[tail - 1] * w + x] <= tmp[next * w + x]) tail--
+                    dq[tail++] = next++
+                }
+                while (dq[head] < y - r) head++
+                dst[y * w + x] = tmp[dq[head] * w + x]
+            }
+        }
+        return dst
+    }
+
     private fun Glyph.centerY(): Float = (minY + maxY) / 2f
 
     /**
@@ -871,7 +1227,11 @@ object SevenSegmentDecoder {
     }
 
     /** 8-connectivity flood fill with an explicit IntArray stack (no boxing). */
-    private fun connectedComponents(binary: IntArray, w: Int, h: Int): List<Component> {
+    private fun connectedComponents(binary: IntArray, w: Int, h: Int): List<Component> =
+        connectedComponentsLabeled(binary, w, h).second
+
+    /** Như [connectedComponents] nhưng trả thêm bản đồ nhãn (nhãn i+1 ứng với phần tử i). */
+    private fun connectedComponentsLabeled(binary: IntArray, w: Int, h: Int): Pair<IntArray, List<Component>> {
         val labels = IntArray(w * h)
         val components = mutableListOf<Component>()
         val stack = IntArray(w * h)
@@ -909,6 +1269,6 @@ object SevenSegmentDecoder {
             }
             components.add(component)
         }
-        return components
+        return labels to components
     }
 }

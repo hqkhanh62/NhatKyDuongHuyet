@@ -56,6 +56,8 @@ data class ScanOverlayState(
     /** Khớp với StableReadingTracker: 4 frame liên tiếp phải trùng chỉ số. */
     val required: Int = 4,
     val liveValue: String? = null,
+    /** Đơn vị hiển thị sau chỉ số live (đường huyết: mmol/L, huyết áp: mmHg). */
+    val unit: String = "mmol/L",
     val meterTime: String? = null,
     val meterDate: String? = null,
     val hint: String? = null,
@@ -170,7 +172,7 @@ fun BoxScope.ScanAlignmentOverlay(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            state.liveValue?.let { InfoChip(text = "$it mmol/L", emphasis = true) }
+            state.liveValue?.let { InfoChip(text = if (state.unit.isBlank()) it else "$it ${state.unit}", emphasis = true) }
             state.meterTime?.let { InfoChip(text = "Giờ $it", emphasis = false) }
             state.meterDate?.let { InfoChip(text = "Ngày $it", emphasis = false) }
             if (state.meterTime == null && state.meterDate == null && state.smallTextSweep) {
