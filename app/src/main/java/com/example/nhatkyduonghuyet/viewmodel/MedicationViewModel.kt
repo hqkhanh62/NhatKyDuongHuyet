@@ -37,6 +37,7 @@ class MedicationViewModel @Inject constructor(
         if (meds.isEmpty()) {
             flowOf(emptyList())
         } else {
+            repository.ensureDailyDefaultsForToday(meds)
             val startOfMonth = Calendar.getInstance().apply {
                 set(Calendar.DAY_OF_MONTH, 1)
                 set(Calendar.HOUR_OF_DAY, 0)

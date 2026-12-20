@@ -113,12 +113,9 @@ fun SessionEntryCard(
     }
 
     fun handleVoiceResult(field: String, speech: String) {
-        val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
         var updatedEntry = logEntry.copy()
 
         when (field) {
-            "medType" -> updatedEntry = updatedEntry.copy(medType = speech, time = currentTime)
-            "dose" -> updatedEntry = updatedEntry.copy(dose = speech, time = currentTime)
             "time" -> updatedEntry = updatedEntry.copy(time = speech)
             "bgBefore" -> {
                 val value = speech.replace(",", ".")
@@ -178,34 +175,12 @@ fun SessionEntryCard(
             Spacer(modifier = Modifier.height(12.dp))
 
             SmartInputTextField(
-                value = logEntry.medType ?: "",
-                onValueChange = { logEntry = logEntry.copy(medType = it.ifEmpty { null }) },
-                label = "Loại insulin/thuốc",
-                onVoiceResult = { handleVoiceResult("medType", it) }
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Row(
+                value = logEntry.time ?: "",
+                onValueChange = { logEntry = logEntry.copy(time = it.ifEmpty { null }) },
+                label = "Giờ",
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                SmartInputTextField(
-                    value = logEntry.dose ?: "",
-                    onValueChange = { logEntry = logEntry.copy(dose = it.ifEmpty { null }) },
-                    label = "Liều",
-                    modifier = Modifier.weight(1f),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    onVoiceResult = { handleVoiceResult("dose", it) }
-                )
-                SmartInputTextField(
-                    value = logEntry.time ?: "",
-                    onValueChange = { logEntry = logEntry.copy(time = it.ifEmpty { null }) },
-                    label = "Giờ",
-                    modifier = Modifier.weight(1f),
-                    onVoiceResult = { handleVoiceResult("time", it) }
-                )
-            }
+                onVoiceResult = { handleVoiceResult("time", it) }
+            )
 
             Spacer(modifier = Modifier.height(8.dp))
 

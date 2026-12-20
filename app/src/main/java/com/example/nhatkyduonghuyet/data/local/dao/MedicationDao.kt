@@ -22,6 +22,9 @@ abstract class MedicationDao {
     @Query("SELECT * FROM medication_logs WHERE medicationId = :medicationId AND date = :date")
     abstract fun getLogsForDate(medicationId: Long, date: String): Flow<List<MedicationLog>>
 
+    @Query("SELECT * FROM medication_logs WHERE medicationId = :medicationId AND date = :date")
+    abstract suspend fun getLogsForDateOnce(medicationId: Long, date: String): List<MedicationLog>
+
     @Query("DELETE FROM medication_logs WHERE medicationId = :medicationId AND session = :session AND date = :date")
     abstract suspend fun deleteLog(medicationId: Long, session: String, date: String)
 
